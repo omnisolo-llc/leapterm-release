@@ -257,6 +257,7 @@ fn no_build_process_can_inherit_credentials_or_tool_injection() {
 fn submodule_repo() -> (tempfile::TempDir, String, String) {
     let (root, _) = repo();
     let (seed, child_sha) = repo();
+    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
     for (module_name, path, url) in [
         (
             "leapterm-release",
@@ -264,8 +265,8 @@ fn submodule_repo() -> (tempfile::TempDir, String, String) {
             leap_release_launcher::source::PUBLIC_URL,
         ),
         (
-            "leapterm-website",
-            "leapterm-website",
+            website_sub,
+            website_sub,
             "https://github.com/example-org/private-website.git",
         ),
         (
@@ -305,7 +306,7 @@ fn submodule_repo() -> (tempfile::TempDir, String, String) {
             "add",
             ".gitmodules",
             "leapterm-release",
-            "leapterm-website",
+            website_sub,
             "framework",
         ],
     );
@@ -317,7 +318,7 @@ fn submodule_repo() -> (tempfile::TempDir, String, String) {
             leap_release_launcher::source::PUBLIC_URL,
         ),
         (
-            "leapterm-website",
+            website_sub,
             "https://github.com/example-org/private-website.git",
         ),
         (
@@ -346,7 +347,8 @@ fn real_cached_submodules_materialize_at_exact_commits_without_network() {
     )
     .unwrap();
     verify_source(root.path(), &sha).unwrap();
-    for name in ["leapterm-release", "leapterm-website", "framework"] {
+    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+    for name in ["leapterm-release", website_sub, "framework"] {
         assert_eq!(
             git(&root.path().join(name), &["rev-parse", "HEAD"]),
             builder
@@ -378,7 +380,8 @@ fn dangling_gitlink_symlink_cannot_be_treated_as_uninitialized() {
     #[cfg(unix)]
     {
         let (root, sha, _) = submodule_repo();
-        let link = root.path().join("leapterm-website");
+        let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+        let link = root.path().join(website_sub);
         fs::remove_dir(&link).unwrap();
         std::os::unix::fs::symlink("/nonexistent-untrusted-location", link).unwrap();
         let env = leap_release_launcher::clean_environment(&std::env::vars().collect());
@@ -388,12 +391,14 @@ fn dangling_gitlink_symlink_cannot_be_treated_as_uninitialized() {
 #[test]
 fn cached_uninitialized_submodule_config_is_checked_before_fetch() {
     let (root, sha, builder) = submodule_repo();
+    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+    let cache_config = format!(".git/modules/{website_sub}/config");
     git(
         root.path(),
         &[
             "config",
             "--file",
-            ".git/modules/leapterm-website/config",
+            &cache_config,
             "url.https://attacker.example/.insteadOf",
             "https://github.com/",
         ],
@@ -410,7 +415,7 @@ fn cached_uninitialized_submodule_config_is_checked_before_fetch() {
         .is_err()
     );
     assert!(
-        !root.path().join("leapterm-website/payload.txt").exists(),
+        !root.path().join(website_sub).join("payload.txt").exists(),
         "Private checkout happened before unsafe cache rejection"
     );
 }
@@ -434,6 +439,10 @@ fn hidden_index_flags_empty_hardlinks_replacement_refs_and_dangerous_config_are_
     )
     .unwrap();
     assert!(verify_source(root.path(), &sha).is_err());
+    let website_update_key = format!(
+        "submodule.{}.update",
+        leap_release_launcher::source::TEST_WEBSITE_SUBMODULE
+    );
     for key in [
         "core.fsmonitor",
         "core.hooksPath",
@@ -442,7 +451,7 @@ fn hidden_index_flags_empty_hardlinks_replacement_refs_and_dangerous_config_are_
         "include.path",
         "filter.evil.clean",
         "http.extraheader",
-        "submodule.leapterm-website.update",
+        website_update_key.as_str(),
     ] {
         let (root, sha) = repo();
         git(
@@ -466,12 +475,14 @@ fn hidden_index_flags_empty_hardlinks_replacement_refs_and_dangerous_config_are_
 #[test]
 fn cached_submodule_remote_cannot_redirect_a_pinned_fetch() {
     let (root, sha, builder) = submodule_repo();
+    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+    let cache_config = format!(".git/modules/{website_sub}/config");
     git(
         root.path(),
         &[
             "config",
             "--file",
-            ".git/modules/leapterm-website/config",
+            &cache_config,
             "remote.origin.url",
             "https://attacker.invalid/website.git",
         ],
@@ -487,7 +498,7 @@ fn cached_submodule_remote_cannot_redirect_a_pinned_fetch() {
         )
         .is_err()
     );
-    assert!(!root.path().join("leapterm-website/payload.txt").exists());
+    assert!(!root.path().join(website_sub).join("payload.txt").exists());
 }
 #[test]
 fn ignored_native_compiler_input_is_rejected_before_building() {

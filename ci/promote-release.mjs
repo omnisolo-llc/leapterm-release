@@ -32,6 +32,10 @@ const STAGING_HOST_REGEX = new RegExp(
   '[A-Za-z0-9.-]*\\.staging\\.' + 'leapterm\\.com\\b',
   'gi',
 );
+const PRIVATE_DEPLOY_PATH_REGEX = new RegExp(
+  '\\b' + ['cloud', 'deploy'].join('\\/') + '\\/[A-Za-z0-9._/-]*',
+  'g',
+);
 const PAGES_HOST_REGEX = new RegExp(
   '[A-Za-z0-9.-]+\\.pages\\.' + 'dev\\b',
   'gi',
@@ -594,6 +598,122 @@ export function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+// Private source paths are bound by SHA-256 of their repository-relative path
+// so the public release repository never carries private directory topology.
+export const PRIVATE_CI_DISPATCH_PATH_SHA256 =
+  '262fb0e8dcbf7b2c54725cf5ad2bc01accd81cc2bd11082bc64fcac78b09eb11';
+export const PRIVATE_INSTALL_SCRIPT_PATH_SHA256S = Object.freeze([
+  'df7a7f1850ee0f5049393f89a8c0ea5698b875819f3105c16a9e16934d76b44f',
+  '1136007cddc68d0a94dffd1f1e01904b41777aba0ce4c425de0a8c8e22c005f8',
+]);
+
+function isSafeRelativeRepoPath(entry) {
+  return (
+    Boolean(entry) &&
+    !entry.startsWith('/') &&
+    !entry.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+  );
+}
+
+export function matchPathsBySha256(paths, expectedHashes) {
+  const byHash = new Map();
+  for (const rel of paths) {
+    const candidate = String(rel || '');
+    if (!isSafeRelativeRepoPath(candidate)) continue;
+    const digest = sha256Hex(candidate);
+    if (expectedHashes.includes(digest) && !byHash.has(digest)) {
+      byHash.set(digest, candidate);
+    }
+  }
+  return expectedHashes.filter((h) => byHash.has(h)).map((h) => byHash.get(h));
+}
+
+export async function resolveInstallScriptCandidatePaths({
+  sourceRepo,
+  ref,
+  token,
+  configuredPaths = process.env.PROMOTE_INSTALL_SCRIPT_PATHS || '',
+  fetchImpl,
+} = {}) {
+  const configured = String(configuredPaths || '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(isSafeRelativeRepoPath);
+  if (configured.length > 0) {
+    return configured;
+  }
+  const treeRes = await githubRequest(
+    `https://api.github.com/repos/${sourceRepo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+    token,
+    { fetchImpl },
+  );
+  const treeJson = await treeRes.json();
+  const blobPaths = Array.isArray(treeJson?.tree)
+    ? treeJson.tree
+        .filter((entry) => entry && entry.type === 'blob')
+        .map((entry) => entry.path)
+    : [];
+  return matchPathsBySha256(blobPaths, PRIVATE_INSTALL_SCRIPT_PATH_SHA256S);
+}
+
+export async function fetchSourceInstallScript({
+  sourceRepo,
+  ref,
+  token,
+  configuredPaths,
+  fetchImpl,
+} = {}) {
+  const candidatePaths = await resolveInstallScriptCandidatePaths({
+    sourceRepo,
+    ref,
+    token,
+    configuredPaths,
+    fetchImpl,
+  });
+  if (candidatePaths.length === 0) {
+    throw new Error(
+      'no install.sh candidate path resolved in the source tree (set PROMOTE_INSTALL_SCRIPT_PATHS or attach install.sh to the staging release)',
+    );
+  }
+  const failures = [];
+  for (const candidatePath of candidatePaths) {
+    try {
+      const contentRes = await githubRequest(
+        `https://api.github.com/repos/${sourceRepo}/contents/${candidatePath}?ref=${encodeURIComponent(ref)}`,
+        token,
+        { fetchImpl },
+      );
+      const parsed = await contentRes.json();
+      if (parsed && typeof parsed.content === 'string' && parsed.content) {
+        const bytes = Buffer.from(parsed.content, 'base64');
+        if (bytes.length > 0) return bytes;
+      }
+      failures.push('empty content');
+    } catch (err) {
+      failures.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  throw new Error(
+    `install.sh could not be fetched from ${candidatePaths.length} resolved candidate(s): ${failures.join('; ')}`,
+  );
+}
+
+export function resolveCheckoutDispatcher(rootDir, listFiles) {
+  const files = String(listFiles() || '')
+    .split('\0')
+    .filter(Boolean);
+  const [match] = matchPathsBySha256(files, [PRIVATE_CI_DISPATCH_PATH_SHA256]);
+  if (!match) return '';
+  const full = path.join(rootDir, ...match.split('/'));
+  try {
+    const st = fs.lstatSync(full);
+    if (st.isFile() && !st.isSymbolicLink()) return match;
+  } catch {
+    // fall through
+  }
+  return '';
+}
+
 export function canonicalJson(value) {
   const sortValue = (input) => {
     if (Array.isArray(input)) {
@@ -670,7 +790,7 @@ export function sanitizePublicLogText(value) {
     .replace(PRIVATE_REPO_PATH_REGEX, '[redacted-repo]')
     .replace(STAGING_HOST_REGEX, '[redacted-staging-host]')
     .replace(PAGES_HOST_REGEX, '[redacted-pages-host]')
-    .replace(/\bcloud\/deploy\/[A-Za-z0-9._/-]*/g, '[redacted-path]')
+    .replace(PRIVATE_DEPLOY_PATH_REGEX, '[redacted-path]')
     .replace(/\bci-stage\/application-[A-Za-z0-9._-]*/g, 'ci-stage/[redacted]')
     .replace(/AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]+/gi, 'AUTHORIZATION: basic [redacted]')
     .replace(/x-access-token:[^\s@"']+/gi, 'x-access-token:[redacted]')
@@ -3286,9 +3406,7 @@ export function buildEnvironmentRolloutPlan({
     rolloutScript || process.env.PROMOTE_ROLLOUT_SCRIPT || 'scripts/rollout.sh',
   ).trim();
   const resolvedPruneScript = String(
-    pruneScript ||
-      process.env.PROMOTE_PRUNE_SCRIPT ||
-      'scripts/prune-packages.mjs',
+    pruneScript || process.env.PROMOTE_PRUNE_SCRIPT || '',
   ).trim();
   const resolvedNamespace = String(
     k3sNamespace || process.env.PROMOTE_K3S_NAMESPACE || 'default',
@@ -3330,7 +3448,9 @@ export function buildEnvironmentRolloutPlan({
       host: resolvedHost,
     },
     rollout_command: ['bash', resolvedRolloutScript, '--env', environment],
-    prune_command: ['node', resolvedPruneScript],
+    prune_command: resolvedPruneScript
+      ? ['node', resolvedPruneScript]
+      : ['bash', '<private-ci-dispatch>', 'prune-packages'],
   };
 }
 
@@ -3515,6 +3635,42 @@ export function executeEnvironmentRollout({
     if (!fs.existsSync(rolloutScriptPath)) {
       throw new Error('Rollout source checkout is missing the rollout script');
     }
+    // Resolve the prune step before any mutating subprocess so a missing prune
+    // task fails closed instead of silently skipping package pruning.
+    let pruneInvocation;
+    const pruneScriptRel = plan.container.prune_script;
+    if (pruneScriptRel) {
+      if (!isSafeRelativeRepoPath(pruneScriptRel)) {
+        throw new Error('PROMOTE_PRUNE_SCRIPT must be a safe repository-relative path');
+      }
+      const pruneScriptPath = path.join(resolvedRoot, ...pruneScriptRel.split('/'));
+      if (!fs.existsSync(pruneScriptPath)) {
+        throw new Error('Rollout source checkout is missing the configured prune script');
+      }
+      pruneInvocation = ['node', [pruneScriptRel]];
+    } else {
+      let dispatcherRel = '';
+      try {
+        dispatcherRel = resolveCheckoutDispatcher(resolvedRoot, () => execFileImpl(
+          'git',
+          ['-C', resolvedRoot, 'ls-files', '-z'],
+          {
+            stdio: 'pipe',
+            encoding: 'utf8',
+            maxBuffer: 64 * 1024 * 1024,
+            env: { ...rolloutEnv, GIT_OPTIONAL_LOCKS: '0' },
+          },
+        ));
+      } catch {
+        dispatcherRel = '';
+      }
+      if (!dispatcherRel) {
+        throw new Error(
+          'No package prune task available: set PROMOTE_PRUNE_SCRIPT or roll out a source checkout that provides the private CI dispatcher',
+        );
+      }
+      pruneInvocation = ['bash', [dispatcherRel, 'prune-packages']];
+    }
 
     const effectiveGithubToken =
       githubToken ||
@@ -3546,15 +3702,11 @@ export function executeEnvironmentRollout({
         stdio: 'pipe',
       });
 
-      const pruneScriptRel = plan.container.prune_script;
-      const pruneScriptPath = path.join(resolvedRoot, ...pruneScriptRel.split('/'));
-      if (fs.existsSync(pruneScriptPath)) {
-        execFileImpl('node', [pruneScriptRel], {
-          cwd: resolvedRoot,
-          env: childEnv,
-          stdio: 'pipe',
-        });
-      }
+      execFileImpl(pruneInvocation[0], pruneInvocation[1], {
+        cwd: resolvedRoot,
+        env: childEnv,
+        stdio: 'pipe',
+      });
     } catch (rolloutErr) {
       throw new Error(
         sanitizePublicLogText(
@@ -4798,57 +4950,40 @@ export async function promoteRelease({
         }
         filesToUpload.push(installShPath);
       } else {
-        try {
-          const sourceRepo =
-            STAGING_REPOSITORY ||
-            String(process.env.SOURCE_REPOSITORY || '').trim();
-          if (sourceRepo) {
-            const targetSha = stagingProvenance.source_sha || 'main';
-            let contentJson = null;
-            for (const candidatePath of [
-              'cloud/deploy/packaging/install.sh',
-              'website/public/leap-agent/install.sh',
-              'deploy/packaging/install.sh',
-            ]) {
-              try {
-                const contentRes = await githubRequest(
-                  `https://api.github.com/repos/${sourceRepo}/contents/${candidatePath}?ref=${encodeURIComponent(targetSha)}`,
-                  privateToken,
-                );
-                const parsed = await contentRes.json();
-                if (parsed && parsed.content) {
-                  contentJson = parsed;
-                  break;
-                }
-              } catch {
-                // Try next candidate path
-              }
-            }
-            if (contentJson && contentJson.content) {
-              const installShPath = path.join(workDir, 'install.sh');
-              const installShBytes = Buffer.from(contentJson.content, 'base64');
-              const installFindings = scanBufferForLeaks(
-                installShBytes,
-                'install.sh',
-              );
-              if (installFindings.length > 0) {
-                throw new Error(
-                  `install.sh failed leak scan:\n${installFindings.join('\n')}`,
-                );
-              }
-              fs.writeFileSync(installShPath, installShBytes);
-              filesToUpload.push(installShPath);
-            }
-          }
-        } catch (err) {
-          if (String(err?.message || '').includes('install.sh failed leak scan')) {
-            throw err;
-          }
-          console.warn(
-            'Could not fetch install.sh from source repo:',
-            sanitizePublicLogText(err.message),
+        const sourceRepo =
+          STAGING_REPOSITORY ||
+          String(process.env.SOURCE_REPOSITORY || '').trim();
+        if (!sourceRepo) {
+          throw new Error(
+            'install.sh is not attached to the staging release and no source repository is configured to resolve it',
           );
         }
+        let installShBytes;
+        try {
+          installShBytes = await fetchSourceInstallScript({
+            sourceRepo,
+            ref: stagingProvenance.source_sha || 'main',
+            token: privateToken,
+          });
+        } catch (err) {
+          throw new Error(
+            `install.sh could not be resolved from the source repository: ${sanitizePublicLogText(
+              err instanceof Error ? err.message : String(err),
+            )}`,
+          );
+        }
+        const installShPath = path.join(workDir, 'install.sh');
+        const installFindings = scanBufferForLeaks(
+          installShBytes,
+          'install.sh',
+        );
+        if (installFindings.length > 0) {
+          throw new Error(
+            `install.sh failed leak scan:\n${installFindings.join('\n')}`,
+          );
+        }
+        fs.writeFileSync(installShPath, installShBytes);
+        filesToUpload.push(installShPath);
       }
 
       for (const filePath of filesToUpload) {

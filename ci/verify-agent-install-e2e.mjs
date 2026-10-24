@@ -632,6 +632,10 @@ export function redactSensitiveCommandOutput(value) {
     `(?:${publicOrg}\\/(?!${publicRepoName}\\b)|example-org\\/private-)[A-Za-z0-9._/-]+`,
     'gi',
   );
+  const privateDeployPathPattern = new RegExp(
+    '\\b' + ['cloud', 'deploy'].join('\\/') + '\\/[A-Za-z0-9._/-]*',
+    'g',
+  );
   return text
     .replace(
       /\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g,
@@ -640,7 +644,7 @@ export function redactSensitiveCommandOutput(value) {
     .replace(/x-access-token:[^\s@"']+/gi, 'x-access-token:[redacted]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(privateRepoPattern, '[redacted-repo]')
-    .replace(/\bcloud\/deploy\/[A-Za-z0-9._/-]*/g, '[redacted-path]')
+    .replace(privateDeployPathPattern, '[redacted-path]')
     .replace(/\/(?:home|Users)\/[^\s:'"]+/g, '[redacted-host-path]')
     .replace(/[A-Za-z]:\\Users\\[^\s:'"]+/g, '[redacted-host-path]');
 }

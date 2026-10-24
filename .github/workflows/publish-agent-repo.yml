@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Leap Agent version to build and publish (must match core/crates/leap-agent/Cargo.toml, e.g. 0.1.7)
+        description: Leap Agent version to build and publish (e.g. 0.1.7)
         required: true
         type: string
       source_ref:
@@ -96,6 +96,7 @@ jobs:
           MATRIX_TARGET: ${{ matrix.target }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
+          PUBLIC_CI_DISPATCH: ${{ secrets.PUBLIC_CI_DISPATCH || vars.PUBLIC_CI_DISPATCH }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
@@ -153,12 +154,49 @@ jobs:
           RESOLVED_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
           echo "::add-mask::${RESOLVED_SHA}"
 
-          npm ci --prefix "$SRC_DIR/api/gen/typescript" --ignore-scripts
-          npm ci --prefix "$SRC_DIR/cloud/deploy/cloudflare-worker" --ignore-scripts
-          npm ci --prefix "$SRC_DIR/cloud/deploy/mcp-worker" --ignore-scripts
-
+          DISPATCH_BIN="$(node -e '
+            const { execFileSync } = require("node:child_process");
+            const { createHash } = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const src = process.argv[1];
+            const override = String(process.env.PUBLIC_CI_DISPATCH || "").trim();
+            const expected = "262fb0e8dcbf7b2c54725cf5ad2bc01accd81cc2bd11082bc64fcac78b09eb11";
+            const safeRegular = (rel) => {
+              if (!rel || rel.startsWith("/") || rel.split("/").some((p) => !p || p === "." || p === "..")) return null;
+              const full = path.join(src, rel);
+              try {
+                const st = fs.lstatSync(full);
+                if (st.isFile() && !st.isSymbolicLink()) return full;
+              } catch {}
+              return null;
+            };
+            if (override) {
+              const p = safeRegular(override);
+              if (!p) {
+                process.stderr.write("Error: PUBLIC_CI_DISPATCH override does not name a regular tracked file in the source checkout\n");
+                process.exit(1);
+              }
+              process.stdout.write(p);
+              process.exit(0);
+            }
+            const files = execFileSync("git", ["-C", src, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 })
+              .split("\0")
+              .filter(Boolean);
+            for (const rel of files) {
+              if (createHash("sha256").update(rel).digest("hex") === expected) {
+                const p = safeRegular(rel);
+                if (p) {
+                  process.stdout.write(p);
+                  process.exit(0);
+                }
+              }
+            }
+            process.stderr.write("Error: source checkout provides no private CI dispatcher\n");
+            process.exit(1);
+          ' "$SRC_DIR")" || { echo "Error: private CI dispatcher resolution failed" >&2; exit 1; }
           env GITHUB_SHA="$RESOLVED_SHA" \
-            bash "$SRC_DIR/scripts/release/prepare-freerdp.sh" "$FREERDP_PREFIX"
+            bash "$DISPATCH_BIN" prepare-agent-build --freerdp-prefix "$FREERDP_PREFIX"
           TARGET_UNDERSCORE="${MATRIX_TARGET//-/_}"
           TARGET_UPPER="${TARGET_UNDERSCORE^^}"
           env \

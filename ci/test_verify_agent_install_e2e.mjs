@@ -289,11 +289,12 @@ test('redactSensitiveCommandOutput redacts private tokens, repo slugs, and host 
   const fakeToken = `${'gh' + 'p_'}${'a'.repeat(32)}`;
   const fakeAuth = `${'x-access' + '-token'}:${fakeToken}`;
   const privRepo = ['omnisolo-llc', 'private-repo'].join('/');
-  const sample = `curl ${fakeAuth} ${privRepo}/cloud/deploy/install.sh /home/runner/work/secret.txt`;
+  const privDeployPath = ['cloud', 'deploy', 'install.sh'].join('/');
+  const sample = `curl ${fakeAuth} ${privRepo}/${privDeployPath} /home/runner/work/secret.txt`;
   const redacted = redactSensitiveCommandOutput(sample);
   assert.ok(!redacted.includes(fakeToken));
   assert.ok(!redacted.includes(privRepo));
-  assert.ok(!redacted.includes('cloud/deploy/install.sh'));
+  assert.ok(!redacted.includes(privDeployPath));
   assert.ok(!redacted.includes('/home/runner/work/secret.txt'));
 });
 

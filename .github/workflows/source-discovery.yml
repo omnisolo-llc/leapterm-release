@@ -47,4 +47,5 @@ jobs:
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_METADATA_READ_TOKEN: ${{ secrets.SOURCE_METADATA_READ_TOKEN }}
           SOURCE_CI_APPROVAL_READ_TOKEN: ${{ secrets.SOURCE_CI_APPROVAL_READ_TOKEN }}
+          SOURCE_CI_MIGRATION_PATH: ${{ secrets.SOURCE_CI_MIGRATION_PATH || vars.SOURCE_CI_MIGRATION_PATH }}
         run: bash ci/native-release/run.sh discover-source-ci
