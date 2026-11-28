@@ -3185,8 +3185,11 @@ test('pruneGithubReleases retains newest stable releases and currentTag while pr
     path.resolve(import.meta.dirname, '..', '.github/workflows/promote-release.yml'),
     'utf8',
   );
-  assert.match(promoteYml, /--project-name leapterm-cdn/);
-  assert.match(promoteYml, /for PAGES_PROJ in leapterm-cdn leapterm-website leapterm-docs/);
+  assert.match(promoteYml, /--project-name leapterm-cloud-web/);
+  assert.match(promoteYml, /--web-config/);
+  assert.match(promoteYml, /for PAGES_PROJ in leapterm-website leapterm-docs/);
+  assert.doesNotMatch(promoteYml, /--project-name leapterm-cdn/);
+  assert.doesNotMatch(promoteYml, /cdn\.leapterm\.com/);
   assert.match(promoteYml, /--prune-github-releases/);
 });
 
