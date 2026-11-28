@@ -265,17 +265,18 @@ jobs:
                     exit 1
                   fi
                 fi
-                echo "==> Staging and deploying compiled Flutter Wasm bundle ($WEB_ARCHIVE_NAME) to unified Cloudflare Pages CDN (leapterm-cdn -> https://cdn.leapterm.com)..."
+                echo "==> Staging and deploying compiled Flutter Wasm bundle ($WEB_ARCHIVE_NAME) to Cloudflare Workers Static Assets (leapterm-cloud-web -> https://cloud.leapterm.com)..."
                 if [ -f "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" ]; then
                   run_sanitized "stage-web-cdn-pages deploy" node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" \
                     --archive "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
                     --dist "$DOCS_TMP_DIR/cdn-dist" \
+                    --web-config "$DOCS_TMP_DIR/source/cloud/deploy/flutter-web/production-config.json" \
                     --version "$NORMALIZED_VER" \
                     --build-number "${PROMOTE_BUILD_NUMBER:-0}" \
                     --deploy \
-                    --project-name leapterm-cdn \
+                    --project-name leapterm-cloud-web \
                     --clean-local
-                  node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --status --project-name leapterm-cdn >/dev/null 2>&1 || true
+                  node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --status --project-name leapterm-cloud-web >/dev/null 2>&1 || true
                 else
                   run_sanitized "promote-release web CDN deploy" node "$GITHUB_WORKSPACE/ci/promote-release.mjs" \
                     --deploy-web-cdn \
@@ -283,13 +284,13 @@ jobs:
                     --dist "$DOCS_TMP_DIR/cdn-dist" \
                     --version "$NORMALIZED_VER" \
                     --build-number "${PROMOTE_BUILD_NUMBER:-0}" \
-                    --project-name leapterm-cdn
+                    --project-name leapterm-cloud-web
                 fi
               fi
             fi
             run_sanitized "wrangler pages deploy docs" npx wrangler pages deploy dist/docs --project-name=leapterm-docs --branch=main --commit-dirty=true
             run_sanitized "wrangler pages deploy website" npx wrangler pages deploy dist --project-name=leapterm-website --branch=main --commit-dirty=true
-            for PAGES_PROJ in leapterm-cdn leapterm-website leapterm-docs; do
+            for PAGES_PROJ in leapterm-website leapterm-docs; do
               if [ -f "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" ]; then
                 node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --prune-only --project-name "$PAGES_PROJ" >/dev/null 2>&1 || true
               else
