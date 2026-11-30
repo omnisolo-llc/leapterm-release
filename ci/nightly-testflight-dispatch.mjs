@@ -86,6 +86,56 @@ export function computeNextPatchVersion(versions = [], baseline = BASELINE_VERSI
   return `${parsed.parts[0]}.${parsed.parts[1]}.${parsed.parts[2] + 1}`;
 }
 
+export function maskGithubSecretValue(value, env = process.env) {
+  if (trimEnv(env, 'GITHUB_ACTIONS') !== 'true') {
+    return;
+  }
+  const raw = String(value ?? '');
+  if (!raw) {
+    return;
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length >= 4) {
+      console.log(`::add-mask::${trimmed}`);
+    }
+  }
+}
+
+export function formatRedactedDispatchArgs(args = []) {
+  return args.map((arg) =>
+    String(arg).replace(/^(source_sha=)[0-9a-f]{40}$/i, '$1[redacted]'),
+  );
+}
+
+export function buildGhDispatchEnv(env = process.env) {
+  const token =
+    trimEnv(env, 'GH_TOKEN') ||
+    trimEnv(env, 'PRIVATE_RELEASE_TOKEN') ||
+    trimEnv(env, 'GITHUB_TOKEN');
+  const minimal = {};
+  for (const key of [
+    'PATH',
+    'HOME',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'SYSTEMROOT',
+    'COMSPEC',
+    'USERPROFILE',
+    'LANG',
+    'LC_ALL',
+  ]) {
+    if (env?.[key] !== undefined && env[key] !== '') {
+      minimal[key] = env[key];
+    }
+  }
+  if (token) {
+    minimal.GH_TOKEN = token;
+  }
+  return minimal;
+}
+
 export function resolveAppleApiCredentials(env = process.env) {
   let jsonConfig = {};
   const rawJson = trimEnv(env, 'APPLE_CONFIG') || trimEnv(env, 'IOS_SIGNING_CONFIG');
@@ -112,6 +162,24 @@ export function resolveAppleApiCredentials(env = process.env) {
     trimEnv(env, 'APP_STORE_CONNECT_APP_ID') ||
     String(jsonConfig.APP_STORE_CONNECT_APP_ID || '').trim() ||
     DEFAULT_ASC_APP_ID;
+  for (const [k, v] of Object.entries(jsonConfig)) {
+    if (
+      typeof v === 'string' &&
+      /(?:KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE|PRIVATE|CERT|ISSUER|PROFILE|BASE64)/i.test(k)
+    ) {
+      maskGithubSecretValue(v, env);
+    }
+  }
+  maskGithubSecretValue(keyId, env);
+  maskGithubSecretValue(issuerId, env);
+  maskGithubSecretValue(apiKeyBase64, env);
+  if (apiKeyBase64 && trimEnv(env, 'GITHUB_ACTIONS') === 'true') {
+    try {
+      maskGithubSecretValue(Buffer.from(apiKeyBase64, 'base64').toString('utf8'), env);
+    } catch {
+      // Ignore non-UTF8 base64 payloads.
+    }
+  }
   return { keyId, issuerId, apiKeyBase64, appId };
 }
 
@@ -171,6 +239,7 @@ export async function queryHighestAscBuild({
         dsaEncoding: 'ieee-p1363',
       },
     ).toString('base64url')}`;
+    maskGithubSecretValue(token, env);
 
     const url = `https://api.appstoreconnect.apple.com/v1/builds?filter[app]=${encodeURIComponent(
       appId,
@@ -812,15 +881,20 @@ export async function main({
     }
   }
 
+  if (plan.sourceSha) {
+    maskGithubSecretValue(plan.sourceSha, env);
+  }
   console.log(
-    `[nightly-dispatch] Source selection: ${plan.sourceSha || 'latest main (resolved by release.yml)'}`,
+    `[nightly-dispatch] Source selection: ${plan.sourceSha ? 'verified pinned commit (redacted)' : 'latest main (resolved by release.yml)'}`,
   );
   console.log(`[nightly-dispatch] Version:          ${plan.version}`);
   console.log(`[nightly-dispatch] Build Number:     ${plan.buildNumber}`);
   console.log(`[nightly-dispatch] Verify Target:    ${plan.target}`);
 
   const args = buildNightlyDispatchArgs(plan);
-  console.log(`[nightly-dispatch] Running: gh ${args.join(' ')}`);
+  console.log(
+    `[nightly-dispatch] Running: gh ${formatRedactedDispatchArgs(args).join(' ')}`,
+  );
 
   if (env.DRY_RUN === 'true' || argv.includes('--dry-run')) {
     console.log('[nightly-dispatch] Dry run complete; skipping actual dispatch.');
@@ -829,7 +903,7 @@ export async function main({
 
   execFileImpl('gh', args, {
     stdio: 'inherit',
-    env,
+    env: buildGhDispatchEnv(env),
   });
   console.log(
     '[nightly-dispatch] Successfully dispatched twice-daily release & TestFlight workflow!',

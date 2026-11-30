@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import {
   GHCR_CONTAINER_REGISTRY,
   LEGACY_KEYRING_ASSET,
+  PINNED_WRANGLER_VERSION,
   PRIMARY_CONTAINER_REGISTRY,
   PRIMARY_KEYRING_ASSET,
   PUBLIC_REPOSITORY,
@@ -22,6 +23,8 @@ import {
   buildPrivateIosStorageKeys,
   buildPublicReleaseBody,
   buildPublicSha256Sums,
+  buildRolloutBaseEnv,
+  buildWranglerEnv,
   canonicalJson,
   createAppStoreConnectJwt,
   createZipBuffer,
@@ -29,6 +32,7 @@ import {
   executeEnvironmentRollout,
   filterPublicDownloadLinks,
   filterPublicProvenance,
+  maskSensitiveJsonObject,
   mergeAppleSigningConfig,
   mergeWaveStagingMetadata,
   parseInternalTesterEmails,
@@ -3280,20 +3284,32 @@ test('sanitizePublicLogText, syncAppleInternalTesters masking, and install.sh le
   );
   assert.ok(scanBufferForLeaks(stagingInstall, 'install.sh').length > 0);
   assert.ok(
-    scanBufferForLeaks(Buffer.from(`HOST="leap.${'phslc' + '.com'}"\n`), 'env.sh').some((f) =>
-      f.includes('private dev domain'),
+    scanBufferForLeaks(Buffer.from('HOST="cluster.internal"\n'), 'env.sh').some((f) =>
+      f.includes('internal local cluster or dev domain'),
     ),
   );
   assert.ok(
-    scanBufferForLeaks(Buffer.from(`CLUSTER="${'my' + 'k3s'}"\n`), 'env.sh').some((f) =>
-      f.includes('internal cluster name'),
+    scanBufferForLeaks(Buffer.from('IP="192.168.10.20"\n'), 'env.sh').some((f) =>
+      f.includes('private RFC1918 IPv4 address'),
     ),
   );
   assert.ok(
-    scanBufferForLeaks(Buffer.from(`DIR="/home/${'kevin'}/work"\n`), 'env.sh').some((f) =>
+    scanBufferForLeaks(Buffer.from('DIR="/home/alice/work"\n'), 'env.sh').some((f) =>
       f.includes('developer workstation path'),
     ),
   );
+  const prevLiterals = process.env.PROMOTE_FORBIDDEN_LEAK_LITERALS;
+  process.env.PROMOTE_FORBIDDEN_LEAK_LITERALS = 'corp-dev.example,custom-cluster';
+  try {
+    assert.ok(
+      scanBufferForLeaks(Buffer.from('HOST="app.corp-dev.example"\n'), 'env.sh').some((f) =>
+        f.includes('configured private literal'),
+      ),
+    );
+  } finally {
+    if (prevLiterals === undefined) delete process.env.PROMOTE_FORBIDDEN_LEAK_LITERALS;
+    else process.env.PROMOTE_FORBIDDEN_LEAK_LITERALS = prevLiterals;
+  }
 });
 
 test('promoteRelease enforces RELEASE_APPROVER_TEAM_SLUG when GITHUB_ACTOR is set and sanitizes GitHub API failure URLs', async (t) => {
@@ -3433,6 +3449,159 @@ test('promoteIosToAppStoreConnect handles duplicate altool upload and transient 
   assert.ok(fetchCallCount >= 3);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('security hardening: wrangler pinning/scrubbed env (H1), token separation/rollout env isolation (H2), masking/GIT_CONFIG_COUNT (M1), and generic leak patterns (L2)', async (t) => {
+  // H1: deployCompiledWebCdnAssets pins wrangler version and strips unrelated secrets
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-sec-h1-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const bundleDir = path.join(tmpDir, 'web');
+  const distDir = path.join(tmpDir, 'dist');
+  fs.mkdirSync(path.join(bundleDir, 'canvaskit'), { recursive: true });
+  fs.writeFileSync(
+    path.join(bundleDir, 'main.dart.wasm'),
+    Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00]),
+  );
+  fs.writeFileSync(path.join(bundleDir, 'main.dart.mjs'), 'export async function compileStreaming(b){return b;}\n');
+  fs.writeFileSync(path.join(bundleDir, 'flutter_bootstrap.js'), 'console.log("ok");');
+  fs.writeFileSync(path.join(bundleDir, 'canvaskit', 'skwasm.js'), 'console.log("ok");');
+  fs.writeFileSync(path.join(bundleDir, 'canvaskit', 'skwasm.wasm'), Buffer.from('\0asm\x01\x00\x00\x00'));
+
+  const sentinelSecrets = {
+    PRIVATE_RELEASE_TOKEN: 'ghp_sentinel_private_token_1234567890',
+    PACKAGE_SIGNING_CONFIG: '{"GPG_PRIVATE_KEY_BASE64":"sentinel"}',
+    GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: '{"private_key":"sentinel"}',
+    DOCKER_HUB_PAT_READ_WRITE: 'dckr_pat_sentinel',
+    GITHUB_TOKEN: 'ghs_sentinel_github_token',
+    IOS_SIGNING_CONFIG: '{"IOS_DISTRIBUTION_CERTIFICATE_PASSWORD":"sentinel-p12-pass"}',
+    APPLE_CONFIG: '{"APP_STORE_CONNECT_API_KEY_BASE64":"sentinel-asc-key"}',
+  };
+  const prevEnv = {};
+  for (const [k, v] of Object.entries(sentinelSecrets)) {
+    prevEnv[k] = process.env[k];
+    process.env[k] = v;
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  let wranglerCall = null;
+  await deployCompiledWebCdnAssets({
+    bundleDir,
+    distDir,
+    projectName: 'leapterm-cdn',
+    version: '0.1.0',
+    buildNumber: '12',
+    accountId: 'acc-999',
+    apiToken: 'cf-tok-999',
+    execFileImpl: (cmd, args, opts) => {
+      wranglerCall = { cmd, args, env: opts.env };
+      return '';
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ success: true, result: [] }), { status: 200 }),
+  });
+
+  assert.equal(wranglerCall.cmd, 'npx');
+  assert.ok(
+    wranglerCall.args.includes(`wrangler@${PINNED_WRANGLER_VERSION}`),
+    `Expected pinned wrangler@${PINNED_WRANGLER_VERSION}, got ${wranglerCall.args.join(' ')}`,
+  );
+  assert.ok(!wranglerCall.args.includes('wrangler'), 'Unpinned bare wrangler must not be passed to npx');
+  assert.equal(wranglerCall.env.CLOUDFLARE_API_TOKEN, 'cf-tok-999');
+  assert.equal(wranglerCall.env.CLOUDFLARE_ACCOUNT_ID, 'acc-999');
+  assert.equal(wranglerCall.env.WRANGLER_SEND_METRICS, 'false');
+  for (const forbidden of [...Object.keys(sentinelSecrets), 'KUBECONFIG']) {
+    assert.equal(wranglerCall.env[forbidden], undefined, `wrangler env leaked ${forbidden}`);
+  }
+  const builtWrangler = buildWranglerEnv({ accountId: 'a', apiToken: 'b', env: { PATH: '/usr/bin', ...sentinelSecrets } });
+  assert.equal(builtWrangler.PRIVATE_RELEASE_TOKEN, undefined);
+
+  // H2: executeEnvironmentRollout uses minimal allowlisted env (strips signing/play/apple secrets)
+  const rolloutBase = buildRolloutBaseEnv('/tmp/kc', {
+    PATH: '/usr/bin',
+    CLOUDFLARE_API_TOKEN: 'cf-ok',
+    ...sentinelSecrets,
+  });
+  assert.equal(rolloutBase.KUBECONFIG, '/tmp/kc');
+  assert.equal(rolloutBase.CLOUDFLARE_API_TOKEN, 'cf-ok');
+  for (const forbidden of [
+    'PRIVATE_RELEASE_TOKEN',
+    'PACKAGE_SIGNING_CONFIG',
+    'GOOGLE_PLAY_SERVICE_ACCOUNT_JSON',
+    'IOS_SIGNING_CONFIG',
+    'APPLE_CONFIG',
+  ]) {
+    assert.equal(rolloutBase[forbidden], undefined, `rollout base env leaked ${forbidden}`);
+  }
+
+  // H2: promoteRelease rejects PRIVATE_RELEASE_TOKEN being reused as publicToken for public GitHub releases
+  await assert.rejects(
+    promoteRelease({
+      version: '0.1.5',
+      privateToken: 'same-pat-token',
+      publicToken: 'same-pat-token',
+      githubToken: '',
+      publishGithubRelease: true,
+      rolloutEnvironment: 'none',
+    }),
+    /GITHUB_TOKEN rather than PRIVATE_RELEASE_TOKEN/,
+  );
+
+  // H1 + H2 + M1: promote-release.yml workflow hardening checks
+  const promoteYml = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', '.github/workflows/promote-release.yml'),
+    'utf8',
+  );
+  assert.doesNotMatch(promoteYml, /npx\s+(?:--yes\s+)?wrangler\b/);
+  assert.doesNotMatch(promoteYml, /\bSOURCE_DEPLOY_KEY\b/);
+  assert.doesNotMatch(promoteYml, /\bSOURCE_KNOWN_HOSTS\b/);
+  assert.doesNotMatch(promoteYml, /\bSOURCE_SUBMODULE_TOKEN\b/);
+  assert.doesNotMatch(promoteYml, /GH_TOKEN:\s*\$\{\{\s*secrets\.PRIVATE_RELEASE_TOKEN\s*\}\}/);
+  assert.doesNotMatch(promoteYml, /git\s+-C\s+[^\n]*-c\s+["']?http\.https:\/\/github\.com\/\.extraHeader/i);
+  assert.match(promoteYml, /GIT_CONFIG_COUNT=1/);
+  assert.match(promoteYml, /PROMOTE_SOURCE_SHA_OUT:/);
+  assert.match(promoteYml, /PROMOTE_SOURCE_SHA_FILE:/);
+  assert.doesNotMatch(promoteYml, /slice\(-25\)/);
+
+  // M1: maskSensitiveJsonObject emits ::add-mask:: for secret sub-fields when GITHUB_ACTIONS=true
+  const prevActions = process.env.GITHUB_ACTIONS;
+  const prevLog = console.log;
+  const masks = [];
+  process.env.GITHUB_ACTIONS = 'true';
+  console.log = (...a) => masks.push(a.join(' '));
+  try {
+    maskSensitiveJsonObject({
+      APP_STORE_CONNECT_KEY_ID: 'KEYMASK99',
+      IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: 'p12-secret-password',
+      bundle_label: 'visible-value',
+    });
+  } finally {
+    console.log = prevLog;
+    if (prevActions === undefined) delete process.env.GITHUB_ACTIONS;
+    else process.env.GITHUB_ACTIONS = prevActions;
+  }
+  assert.ok(masks.includes('::add-mask::KEYMASK99'));
+  assert.ok(masks.includes('::add-mask::p12-secret-password'));
+  assert.ok(!masks.includes('::add-mask::visible-value'));
+
+  // M1: sanitizePublicLogText redacts -P/-p/-s CLI secrets
+  const redactedCli = sanitizePublicLogText('security import p12 -P superSecretPass && codesign -f -s "Apple Distribution: Secret" app');
+  assert.ok(!redactedCli.includes('superSecretPass'));
+  assert.ok(!redactedCli.includes('Apple Distribution: Secret'));
+
+  // L2: zero hardcoded personal/internal hostnames, clusters, usernames, or LAN IPs in promote-release.mjs
+  const promoteSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'promote-release.mjs'), 'utf8');
+  for (const forbidden of [
+    ['phs', 'lc'].join(''),
+    ['my', 'k3s'].join(''),
+    ['/home/', 'kev', 'in'].join(''),
+    ['192', '168', '8', '35'].join('.'),
+  ]) {
+    assert.ok(!promoteSrc.toLowerCase().includes(forbidden), `promote-release.mjs leaked internal metadata: ${forbidden}`);
+  }
 });
 
 

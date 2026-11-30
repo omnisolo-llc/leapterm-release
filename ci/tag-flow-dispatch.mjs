@@ -92,21 +92,45 @@ export function buildDispatchArguments({
   return args;
 }
 
+export function buildTagFlowGhEnv(token, env = process.env) {
+  const minimal = {
+    GH_TOKEN: token,
+  };
+  for (const key of [
+    'PATH',
+    'HOME',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'SYSTEMROOT',
+    'COMSPEC',
+    'USERPROFILE',
+    'LANG',
+    'LC_ALL',
+  ]) {
+    if (env[key] !== undefined && env[key] !== '') {
+      minimal[key] = env[key];
+    }
+  }
+  return minimal;
+}
+
 export async function dispatchTagFlow({
   tag = process.env.GITHUB_REF_NAME || process.env.GITHUB_REF || '',
   buildNumber = process.env.GITHUB_RUN_NUMBER || '1',
   repo = process.env.GITHUB_REPOSITORY || 'omnisolo-llc/leapterm-release',
   token = process.env.PRIVATE_RELEASE_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '',
+  actor = process.env.GITHUB_ACTOR || '',
   execFileImpl = execFileSync,
 } = {}) {
+  if (actor && /(?:^github-actions\[bot\]$|^dependabot\[bot\]$)/i.test(actor.trim())) {
+    throw new Error(`Refusing automated bot tag dispatch for actor "${actor}"`);
+  }
   const parsed = parseTag(tag);
   console.log(`[Tag Flow] Tag "${parsed.originalTag}" resolved: version=${parsed.version}, buildNumber=${parsed.buildNumber ?? buildNumber}, track=${parsed.track}, buildOnly=${parsed.buildOnly}, autoPromote=${parsed.autoPromote}`);
   const args = buildDispatchArguments({ parsed, buildNumber, repo });
   console.log(`[Tag Flow] Executing: gh ${args.join(' ')}`);
-  const env = {
-    ...process.env,
-    GH_TOKEN: token,
-  };
+  const env = buildTagFlowGhEnv(token);
   execFileImpl('gh', args, { env, stdio: 'inherit' });
   return parsed;
 }

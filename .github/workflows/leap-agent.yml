@@ -50,12 +50,20 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.21.0'
+          package-manager-cache: false
       - name: Provision pinned native Windows installer tooling
         if: startsWith(matrix.platform, 'windows-')
         run: |
-          dotnet tool install --tool-path "$RUNNER_TEMP/agent-wix" wix --version 6.0.2
-          "$RUNNER_TEMP/agent-wix/wix.exe" extension add -g WixToolset.UI.wixext/6.0.2
-          "$RUNNER_TEMP/agent-wix/wix.exe" extension add -g WixToolset.BootstrapperApplications.wixext/6.0.2
+          set -euo pipefail
+          dotnet tool install --tool-path "$RUNNER_TEMP/agent-wix" \
+            --source https://api.nuget.org/v3/index.json \
+            --ignore-failed-sources --no-cache \
+            wix --version 6.0.2
+          wix_bin="$RUNNER_TEMP/agent-wix/wix.exe"
+          test -f "$wix_bin" && test ! -L "$wix_bin"
+          "$wix_bin" --version | grep -Eq '^6\.0\.2([+.-]|$)'
+          "$wix_bin" extension add -g WixToolset.UI.wixext/6.0.2
+          "$wix_bin" extension add -g WixToolset.BootstrapperApplications.wixext/6.0.2
           printf 'LEAP_AGENT_WIX=%s/agent-wix/wix.exe\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Read the pinned agent source
         id: approved
@@ -76,9 +84,12 @@ jobs:
           LEAP_AGENT_PLATFORM: ${{ matrix.platform }}
           LEAP_AGENT_OUTPUT: ${{ runner.temp }}/agent-release
       - name: Require every platform package and verify exact output hashes
+        env:
+          AGENT_APPROVED_VERSION: ${{ steps.approved.outputs.version }}
+          AGENT_PLATFORM: ${{ matrix.platform }}
         run: |
           bash ci/native-release/run.sh verify-agent-handoff --directory "$RUNNER_TEMP/agent-release" \
-            --version '${{ steps.approved.outputs.version }}' --platform '${{ matrix.platform }}'
+            --version "$AGENT_APPROVED_VERSION" --platform "$AGENT_PLATFORM"
       - name: Retain the complete native candidate privately
         run: bash ci/native-release/run.sh retain-artifacts
         env:

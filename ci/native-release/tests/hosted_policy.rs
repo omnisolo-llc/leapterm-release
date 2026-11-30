@@ -1006,3 +1006,51 @@ fn symbolic_workflows_and_actions_cannot_escape_review() {
     .unwrap();
     rejected(dir.path(), "workflow_invalid");
 }
+
+#[test]
+fn all_repository_workflows_pass_strict_runner_and_zero_cache_policy() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_leap-release-launcher"))
+        .args(["audit-runners", "--workflows"])
+        .arg(repository.join(".github/workflows"))
+        .arg("--policy")
+        .arg(repository.join("ci/standard-runner-policy.json"))
+        .env_remove("GITHUB_ACTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(codes(&output).is_empty());
+}
+
+#[test]
+fn release_workflow_actions_cache_is_unconditionally_rejected_and_setup_ruby_requires_no_cache() {
+    let dir = fixture();
+    put(
+        dir.path(),
+        ".github/workflows/release.yml",
+        "jobs:\n  windows_sdk:\n    runs-on: ubuntu-24.04\n    environment: downloads\n    permissions:\n      contents: read\n    steps:\n      - id: sccache_cache\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: /tmp/sccache\n          key: sccache-v1-${{ runner.os }}-windows-sdk-${{ needs.resolve.outputs.source_sha }}\n",
+    );
+    rejected(dir.path(), "actions_storage_forbidden");
+
+    put(
+        dir.path(),
+        ".github/workflows/release.yml",
+        "jobs:\n  external_tests:\n    runs-on: xcode-27\n    steps:\n      - uses: ruby/setup-ruby@651ff0d62c5c79bed6d53ec518387aae20e72c1a\n        with:\n          ruby-version: '3.4.7'\n",
+    );
+    rejected(dir.path(), "implicit_cache_forbidden");
+
+    put(
+        dir.path(),
+        ".github/workflows/release.yml",
+        "jobs:\n  external_tests:\n    runs-on: xcode-27\n    steps:\n      - uses: ruby/setup-ruby@651ff0d62c5c79bed6d53ec518387aae20e72c1a\n        with:\n          ruby-version: '3.4.7'\n          bundler-cache: false\n",
+    );
+    assert!(audit(dir.path()).status.success());
+}

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   parseTag,
   buildDispatchArguments,
+  buildTagFlowGhEnv,
   dispatchTagFlow,
 } from './tag-flow-dispatch.mjs';
 
@@ -129,4 +132,34 @@ test('dispatchTagFlow executes gh workflow run with correct token', async () => 
   assert.equal(executedCmd, 'gh');
   assert.ok(executedArgs.includes('verify_target=windows'));
   assert.equal(executedEnv.GH_TOKEN, 'test-token-123');
+});
+
+test('tag-flow enforces environment protection, bot-actor blocking, main ancestry check, and scrubbed gh env', async () => {
+  const workflowPath = path.resolve(import.meta.dirname, '..', '.github', 'workflows', 'tag-flow.yml');
+  const yml = fs.readFileSync(workflowPath, 'utf8');
+  assert.match(yml, /environment:\s*release-source-approval/);
+  assert.match(yml, /package-manager-cache:\s*false/);
+  assert.match(yml, /github\.actor != 'github-actions\[bot\]'/);
+  assert.match(yml, /compare\/main\.\.\.\$\{GITHUB_SHA\}/);
+
+  await assert.rejects(
+    dispatchTagFlow({
+      tag: 'v0.1.5',
+      actor: 'github-actions[bot]',
+      token: 'tok',
+      execFileImpl: () => {
+        throw new Error('should not execute');
+      },
+    }),
+    /Refusing automated bot tag dispatch/,
+  );
+
+  const env = buildTagFlowGhEnv('ghp_only_this', {
+    PATH: '/usr/bin',
+    PRIVATE_RELEASE_TOKEN: 'leaked-pat',
+    PACKAGE_SIGNING_CONFIG: 'leaked-gpg',
+  });
+  assert.equal(env.GH_TOKEN, 'ghp_only_this');
+  assert.equal(env.PRIVATE_RELEASE_TOKEN, undefined);
+  assert.equal(env.PACKAGE_SIGNING_CONFIG, undefined);
 });
