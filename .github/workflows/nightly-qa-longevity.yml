@@ -79,11 +79,9 @@ jobs:
           node-version: '24.21.0'
           package-manager-cache: false
 
-      - name: Audit strict QA, source-ci, discovery, and contracts workflows against runner policy
+      - name: Audit all workflows (including release.yml) against runner and storage policy
         run: |
-          for wf in nightly-qa-longevity.yml source-ci.yml source-discovery.yml contracts.yml nightly-testflight.yml; do
-            bash ci/native-release/run.sh audit-runners --workflows ".github/workflows/$wf" --policy ci/standard-runner-policy.json
-          done
+          bash ci/native-release/run.sh audit-runners --workflows .github/workflows --policy ci/standard-runner-policy.json
 
       - name: Execute sanitized public-boundary native & Node QA longevity checks
         env:

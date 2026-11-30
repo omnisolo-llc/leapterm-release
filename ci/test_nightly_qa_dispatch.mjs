@@ -201,4 +201,52 @@ test('nightly-qa-longevity.yml and nightly-qa-dispatch.mjs contain zero private 
     `Expected off-peak cron minute avoiding :00/:15/:30 congestion, got ${minute}`,
   );
   assert.match(workflowContent, /runs-on:\s*ubuntu-24\.04/);
+  assert.match(workflowContent, /audit-runners --workflows \.github\/workflows --policy ci\/standard-runner-policy\.json/);
+});
+
+test('nightly-qa-dispatch redacts source_sha from public logs and scrubs gh subprocess env', async () => {
+  const sourceSha = '9'.repeat(40);
+  const builderSha = '8'.repeat(40);
+  const catalogSha256 = '7'.repeat(64);
+  const prevLog = console.log;
+  const logs = [];
+  const ghCalls = [];
+  console.log = (...args) => logs.push(args.join(' '));
+  try {
+    await runNightlyQaDispatch({
+      env: {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        GH_TOKEN: 'ghs_qa_tok',
+        SOURCE_REPOSITORY: 'acme-test/sample-source',
+        GITHUB_SHA: builderSha,
+        INPUT_SOURCE_SHA: sourceSha,
+        INPUT_CATALOG_SHA256: catalogSha256,
+        INPUT_VERIFY_TARGET: 'fast',
+        UNRELATED_SECRET: 'must-not-reach-gh',
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/git/ref/heads/main')) {
+          return { ok: true, status: 200, async json() { return { object: { sha: builderSha } }; } };
+        }
+        if (u.includes('/releases')) return { ok: true, status: 200, async json() { return []; } };
+        return { ok: true, status: 200, async json() { return { workflow_runs: [] }; } };
+      },
+      execFileImpl: (cmd, args, opts) => ghCalls.push({ cmd, args, env: opts.env }),
+    });
+  } finally {
+    console.log = prevLog;
+  }
+
+  assert.ok(logs.includes(`::add-mask::${sourceSha}`));
+  const visibleLogs = logs.filter((l) => !l.startsWith('::add-mask::'));
+  for (const line of visibleLogs) {
+    assert.ok(!line.includes(sourceSha), `nightly-qa log leaked source_sha verbatim: ${line}`);
+  }
+  assert.equal(ghCalls.length, 2);
+  for (const call of ghCalls) {
+    assert.equal(call.env.GH_TOKEN, 'ghs_qa_tok');
+    assert.equal(call.env.UNRELATED_SECRET, undefined);
+  }
 });

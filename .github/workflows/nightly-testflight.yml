@@ -1,5 +1,11 @@
 name: Nightly & Twice-Daily Release
 
+# SECURITY: Production GitHub Environments (`downloads`, `release-source-approval`,
+# `package-signing`, `public-release`, and `app-store`) MUST enforce `main`-only
+# deployment branches AND Required Reviewers. Enabling Required Reviewers ensures
+# scheduled runs pause for human approval before accessing signing keys or publishing.
+# Set repository variable `NIGHTLY_SCHEDULE_DISABLED=true` to halt scheduled runs.
+
 on:
   schedule:
     # Twice a day off busy top-of-hour / :15-:30 congestion windows (04:43 UTC and 16:43 UTC)
@@ -57,7 +63,7 @@ jobs:
   resolve_nightly:
     name: Resolve nightly source & CI gate
     needs: policy
-    if: ${{ !cancelled() && needs.policy.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && needs.policy.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.NIGHTLY_SCHEDULE_DISABLED != 'true') }}
     runs-on: ubuntu-24.04
     environment: downloads
     permissions:
@@ -209,6 +215,7 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ vars.APP_STORE_CONNECT_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ vars.APP_STORE_CONNECT_ISSUER_ID || secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          APP_STORE_CONNECT_APP_ID: ${{ vars.APP_STORE_CONNECT_APP_ID || secrets.APP_STORE_CONNECT_APP_ID }}
           APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_SHA: ${{ github.sha }}

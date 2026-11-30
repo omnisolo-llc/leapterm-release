@@ -1,5 +1,10 @@
 name: Promote Public Release
 
+# SECURITY: Production GitHub Environments (`app-store` and `package-signing`)
+# MUST enforce `main`-only deployment branch restrictions AND Required Reviewers.
+# Public release creation uses `GITHUB_TOKEN` (never `PRIVATE_RELEASE_TOKEN`)
+# so tag creation cannot trigger downstream PAT tag-flow feedback loops.
+
 on:
   workflow_dispatch:
     inputs:
@@ -173,13 +178,11 @@ jobs:
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
-          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
-          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
-          GH_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ADMIN_OPERATOR_ROLES: ${{ secrets.ADMIN_OPERATOR_ROLES }}
           INTERNAL_TESTER_EMAILS: ${{ secrets.INTERNAL_TESTER_EMAILS }}
+          PROMOTE_SOURCE_SHA_OUT: ${{ runner.temp }}/promoted-source-sha.txt
         run: node ci/promote-release.mjs
 
       - name: Verify promoted leap-agent installation and runtime library closure across all platforms
@@ -194,41 +197,59 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
-          GH_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           PROMOTE_VERSION: ${{ inputs.version }}
           PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
+          PROMOTE_SOURCE_SHA_FILE: ${{ runner.temp }}/promoted-source-sha.txt
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
         run: |
           set -euo pipefail
+          umask 077
           if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "==> Deploying website, documentation, and compiled Wasm CDN to Cloudflare Pages (leapterm-website, leapterm-docs)..."
             DOCS_TMP_DIR="$(mktemp -d)"
-            trap 'rm -rf "$DOCS_TMP_DIR"' EXIT
+            chmod 700 "$DOCS_TMP_DIR"
+            mkdir -p "$DOCS_TMP_DIR/npm-home" "$DOCS_TMP_DIR/wrangler-home"
+            trap 'rm -rf "$DOCS_TMP_DIR" "${PROMOTE_SOURCE_SHA_FILE:-}"' EXIT
             run_sanitized() {
               local label="$1"
               shift
               local log_file="$DOCS_TMP_DIR/step-cmd.log"
+              : > "$log_file"
+              chmod 600 "$log_file"
               if ! "$@" >"$log_file" 2>&1; then
-                echo "Error: ${label} failed" >&2
-                LOG_FILE="$log_file" PROMOTE_SCRIPT="$GITHUB_WORKSPACE/ci/promote-release.mjs" node --input-type=module -e '
-                  import fs from "node:fs";
-                  import { pathToFileURL } from "node:url";
-                  const { sanitizePublicLogText } = await import(pathToFileURL(process.env.PROMOTE_SCRIPT).href);
-                  const raw = fs.readFileSync(process.env.LOG_FILE, "utf8");
-                  const lines = sanitizePublicLogText(raw).split(/\r?\n/).slice(-25);
-                  process.stderr.write(lines.join("\n") + "\n");
-                ' || true
+                local status=$?
+                echo "Error: ${label} failed (exit ${status}); raw output suppressed to protect private paths and credentials." >&2
+                rm -f "$log_file"
                 exit 1
               fi
+              rm -f "$log_file"
             }
+            FETCH_REF="$SOURCE_BRANCH"
+            if [ -n "${PROMOTE_SOURCE_SHA_FILE:-}" ] && [ -f "$PROMOTE_SOURCE_SHA_FILE" ] && [ ! -L "$PROMOTE_SOURCE_SHA_FILE" ]; then
+              PINNED_SOURCE_SHA="$(tr -d '[:space:]' < "$PROMOTE_SOURCE_SHA_FILE")"
+              rm -f "$PROMOTE_SOURCE_SHA_FILE"
+              if [[ "$PINNED_SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+                echo "::add-mask::${PINNED_SOURCE_SHA}"
+                FETCH_REF="$PINNED_SOURCE_SHA"
+              fi
+            fi
             git init -q "$DOCS_TMP_DIR/source"
             git -C "$DOCS_TMP_DIR/source" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
             GIT_AUTH="$(printf 'x-access-token:%s' "$PRIVATE_RELEASE_TOKEN" | base64 | tr -d '\n')"
             echo "::add-mask::${GIT_AUTH}"
-            run_sanitized "source checkout fetch" git -C "$DOCS_TMP_DIR/source" -c "http.https://github.com/.extraHeader=AUTHORIZATION: basic ${GIT_AUTH}" fetch --depth=1 -q origin "$SOURCE_BRANCH"
-            git -C "$DOCS_TMP_DIR/source" checkout -q FETCH_HEAD
+            run_sanitized "source checkout fetch" env \
+              GIT_TERMINAL_PROMPT=0 \
+              GIT_CONFIG_NOSYSTEM=1 \
+              GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH}" \
+              git -C "$DOCS_TMP_DIR/source" fetch --depth=1 -q origin "$FETCH_REF"
+            unset GIT_AUTH
+            git -C "$DOCS_TMP_DIR/source" checkout --detach -q FETCH_HEAD
             rm -rf "$DOCS_TMP_DIR/source/.git"
             if [ -d "$DOCS_TMP_DIR/source/website" ]; then
               cd "$DOCS_TMP_DIR/source/website"
@@ -238,21 +259,34 @@ jobs:
               echo "Error: website directory not found in source checkout" >&2
               exit 1
             fi
-            run_sanitized "website npm ci" npm ci --no-audit --no-fund --silent
-            run_sanitized "website build" npm run build --silent
+            run_sanitized "website npm ci" env -i \
+              PATH="$PATH" \
+              HOME="$DOCS_TMP_DIR/npm-home" \
+              TMPDIR="$DOCS_TMP_DIR" \
+              npm ci --no-audit --no-fund --silent
+            run_sanitized "website build" env -i \
+              PATH="$PATH" \
+              HOME="$DOCS_TMP_DIR/npm-home" \
+              TMPDIR="$DOCS_TMP_DIR" \
+              npm run build --silent
             node -e "import('node:fs').then(fs=>fs.appendFileSync('dist/_redirects','/docs https://docs.leapterm.com/ 308\n/docs/* https://docs.leapterm.com/:splat 308\n'))"
+            WRANGLER_BIN="$PWD/node_modules/.bin/wrangler"
+            if [ ! -x "$WRANGLER_BIN" ]; then
+              echo "Error: pinned local wrangler binary missing from locked website dependencies" >&2
+              exit 1
+            fi
             if [ -n "${PROMOTE_VERSION:-}" ]; then
               NORMALIZED_VER="${PROMOTE_VERSION#v}"
               WEB_ARCHIVE_NAME="leapterm-${NORMALIZED_VER}-flutter-web.tar.gz"
               DOWNLOADED_WEB_ARCHIVE="false"
               for CANDIDATE_TAG in "v${NORMALIZED_VER}" "v${NORMALIZED_VER}-fast"; do
-                if gh release download "$CANDIDATE_TAG" --repo "$SOURCE_REPOSITORY" --pattern "$WEB_ARCHIVE_NAME" --pattern "${WEB_ARCHIVE_NAME}.sha256" --dir "$DOCS_TMP_DIR" --clobber 2>/dev/null; then
+                if GH_TOKEN="$PRIVATE_RELEASE_TOKEN" gh release download "$CANDIDATE_TAG" --repo "$SOURCE_REPOSITORY" --pattern "$WEB_ARCHIVE_NAME" --pattern "${WEB_ARCHIVE_NAME}.sha256" --dir "$DOCS_TMP_DIR" --clobber 2>/dev/null; then
                   DOWNLOADED_WEB_ARCHIVE="true"
                   break
                 fi
               done
               if [ "$DOWNLOADED_WEB_ARCHIVE" != "true" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
-                if gh release download "v${NORMALIZED_VER}" --repo "$GITHUB_REPOSITORY" --pattern "$WEB_ARCHIVE_NAME" --pattern "${WEB_ARCHIVE_NAME}.sha256" --dir "$DOCS_TMP_DIR" --clobber 2>/dev/null; then
+                if GH_TOKEN="$GITHUB_TOKEN" gh release download "v${NORMALIZED_VER}" --repo "$GITHUB_REPOSITORY" --pattern "$WEB_ARCHIVE_NAME" --pattern "${WEB_ARCHIVE_NAME}.sha256" --dir "$DOCS_TMP_DIR" --clobber 2>/dev/null; then
                   DOWNLOADED_WEB_ARCHIVE="true"
                 fi
               fi
@@ -267,7 +301,14 @@ jobs:
                 fi
                 echo "==> Staging and deploying compiled Flutter Wasm bundle ($WEB_ARCHIVE_NAME) to Cloudflare Workers Static Assets (leapterm-cloud-web -> https://cloud.leapterm.com)..."
                 if [ -f "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" ]; then
-                  run_sanitized "stage-web-cdn-pages deploy" node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" \
+                  run_sanitized "stage-web-cdn-pages deploy" env -i \
+                    PATH="$PATH" \
+                    HOME="$DOCS_TMP_DIR/wrangler-home" \
+                    TMPDIR="$DOCS_TMP_DIR" \
+                    CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+                    CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+                    WRANGLER_SEND_METRICS=false \
+                    node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" \
                     --archive "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
                     --dist "$DOCS_TMP_DIR/cdn-dist" \
                     --web-config "$DOCS_TMP_DIR/source/cloud/deploy/flutter-web/production-config.json" \
@@ -276,9 +317,23 @@ jobs:
                     --deploy \
                     --project-name leapterm-cloud-web \
                     --clean-local
-                  node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --status --project-name leapterm-cloud-web >/dev/null 2>&1 || true
+                  env -i \
+                    PATH="$PATH" \
+                    HOME="$DOCS_TMP_DIR/wrangler-home" \
+                    TMPDIR="$DOCS_TMP_DIR" \
+                    CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+                    CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+                    WRANGLER_SEND_METRICS=false \
+                    node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --status --project-name leapterm-cloud-web >/dev/null 2>&1 || true
                 else
-                  run_sanitized "promote-release web CDN deploy" node "$GITHUB_WORKSPACE/ci/promote-release.mjs" \
+                  run_sanitized "promote-release web CDN deploy" env -i \
+                    PATH="$PATH" \
+                    HOME="$DOCS_TMP_DIR/wrangler-home" \
+                    TMPDIR="$DOCS_TMP_DIR" \
+                    CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+                    CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+                    WRANGLER_SEND_METRICS=false \
+                    node "$GITHUB_WORKSPACE/ci/promote-release.mjs" \
                     --deploy-web-cdn \
                     --archive "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
                     --dist "$DOCS_TMP_DIR/cdn-dist" \
@@ -288,17 +343,54 @@ jobs:
                 fi
               fi
             fi
-            run_sanitized "wrangler pages deploy docs" npx wrangler pages deploy dist/docs --project-name=leapterm-docs --branch=main --commit-dirty=true
-            run_sanitized "wrangler pages deploy website" npx wrangler pages deploy dist --project-name=leapterm-website --branch=main --commit-dirty=true
+            run_sanitized "wrangler pages deploy docs" env -i \
+              PATH="$PATH" \
+              HOME="$DOCS_TMP_DIR/wrangler-home" \
+              TMPDIR="$DOCS_TMP_DIR" \
+              CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+              CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+              WRANGLER_SEND_METRICS=false \
+              "$WRANGLER_BIN" pages deploy dist/docs --project-name=leapterm-docs --branch=main --commit-dirty=true
+            run_sanitized "wrangler pages deploy website" env -i \
+              PATH="$PATH" \
+              HOME="$DOCS_TMP_DIR/wrangler-home" \
+              TMPDIR="$DOCS_TMP_DIR" \
+              CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+              CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+              WRANGLER_SEND_METRICS=false \
+              "$WRANGLER_BIN" pages deploy dist --project-name=leapterm-website --branch=main --commit-dirty=true
             for PAGES_PROJ in leapterm-website leapterm-docs; do
               if [ -f "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" ]; then
-                node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --prune-only --project-name "$PAGES_PROJ" >/dev/null 2>&1 || true
+                env -i \
+                  PATH="$PATH" \
+                  HOME="$DOCS_TMP_DIR/wrangler-home" \
+                  TMPDIR="$DOCS_TMP_DIR" \
+                  CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+                  CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+                  WRANGLER_SEND_METRICS=false \
+                  node "$DOCS_TMP_DIR/source/scripts/release/stage-web-cdn-pages.mjs" --prune-only --project-name "$PAGES_PROJ" >/dev/null 2>&1 || true
               else
-                node "$GITHUB_WORKSPACE/ci/promote-release.mjs" --prune-pages --project-name "$PAGES_PROJ" >/dev/null 2>&1 || true
+                env -i \
+                  PATH="$PATH" \
+                  HOME="$DOCS_TMP_DIR/wrangler-home" \
+                  TMPDIR="$DOCS_TMP_DIR" \
+                  CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+                  CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+                  WRANGLER_SEND_METRICS=false \
+                  node "$GITHUB_WORKSPACE/ci/promote-release.mjs" --prune-pages --project-name "$PAGES_PROJ" >/dev/null 2>&1 || true
               fi
             done
             if [ -f "$DOCS_TMP_DIR/source/scripts/prune-packages.mjs" ]; then
-              node "$DOCS_TMP_DIR/source/scripts/prune-packages.mjs" >/dev/null 2>&1 || true
+              env -i \
+                PATH="$PATH" \
+                HOME="$DOCS_TMP_DIR/wrangler-home" \
+                TMPDIR="$DOCS_TMP_DIR" \
+                CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
+                CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
+                GITHUB_TOKEN="$GITHUB_TOKEN" \
+                GH_TOKEN="$PRIVATE_RELEASE_TOKEN" \
+                WRANGLER_SEND_METRICS=false \
+                node "$DOCS_TMP_DIR/source/scripts/prune-packages.mjs" >/dev/null 2>&1 || true
             fi
             echo "✓ Website, docs, and compiled Wasm CDN deployment & asset pruning completed"
           else
@@ -364,11 +456,9 @@ jobs:
           INTERNAL_TESTER_EMAILS: ${{ secrets.INTERNAL_TESTER_EMAILS }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
-          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
-          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
-          GH_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node ci/promote-release.mjs
 
   verify_agent_install:

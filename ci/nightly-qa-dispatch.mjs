@@ -447,12 +447,50 @@ export async function resolveNightlyQaPlan({
   };
 }
 
+function formatRedactedQaArgs(args = []) {
+  return args.map((arg) =>
+    String(arg).replace(/^(source_sha=)[0-9a-f]{40}$/i, '$1[redacted]'),
+  );
+}
+
+function buildQaGhEnv(env = process.env) {
+  const token =
+    trimEnv(env, 'GH_TOKEN') ||
+    trimEnv(env, 'PRIVATE_RELEASE_TOKEN') ||
+    trimEnv(env, 'GITHUB_TOKEN');
+  const minimal = {};
+  for (const key of [
+    'PATH',
+    'HOME',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'SYSTEMROOT',
+    'COMSPEC',
+    'USERPROFILE',
+    'LANG',
+    'LC_ALL',
+  ]) {
+    if (env?.[key] !== undefined && env[key] !== '') {
+      minimal[key] = env[key];
+    }
+  }
+  if (token) {
+    minimal.GH_TOKEN = token;
+  }
+  return minimal;
+}
+
 export async function main({
   env = process.env,
   fetchImpl = fetch,
   execFileImpl = execFileSync,
 } = {}) {
   const plan = await resolveNightlyQaPlan({ env, fetchImpl });
+  if (plan.sourceSha && trimEnv(env, 'GITHUB_ACTIONS') === 'true') {
+    console.log(`::add-mask::${plan.sourceSha}`);
+  }
+  const ghEnv = buildQaGhEnv(env);
   const isScheduled =
     trimEnv(env, 'GITHUB_EVENT_NAME') === 'schedule' &&
     trimEnv(env, 'FORCE_DISPATCH') !== 'true';
@@ -472,9 +510,11 @@ export async function main({
       );
       dispatched.skippedSourceCi = true;
     } else if (plan.sourceCiArgs) {
-      console.log(`[nightly-qa] Source-CI mode=${plan.sourceCiMode}: gh ${plan.sourceCiArgs.join(' ')}`);
+      console.log(
+        `[nightly-qa] Source-CI mode=${plan.sourceCiMode}: gh ${formatRedactedQaArgs(plan.sourceCiArgs).join(' ')}`,
+      );
       if (!dryRun) {
-        execFileImpl('gh', plan.sourceCiArgs, { stdio: 'inherit', env });
+        execFileImpl('gh', plan.sourceCiArgs, { stdio: 'inherit', env: ghEnv });
       }
       dispatched.sourceCi = true;
     } else {
@@ -493,10 +533,10 @@ export async function main({
       dispatched.skippedBuildVerify = true;
     } else {
       console.log(
-        `[nightly-qa] Build-only multi-platform verify (${plan.verifyTarget}): gh ${plan.buildVerifyArgs.join(' ')}`,
+        `[nightly-qa] Build-only multi-platform verify (${plan.verifyTarget}): gh ${formatRedactedQaArgs(plan.buildVerifyArgs).join(' ')}`,
       );
       if (!dryRun) {
-        execFileImpl('gh', plan.buildVerifyArgs, { stdio: 'inherit', env });
+        execFileImpl('gh', plan.buildVerifyArgs, { stdio: 'inherit', env: ghEnv });
       }
       dispatched.buildVerify = true;
     }

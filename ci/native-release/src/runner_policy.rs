@@ -215,95 +215,6 @@ fn candidate_identity(env: &Value, target: &str, role: CandidateRole) -> bool {
                         )
                     )
             }
-            "SCCACHE_DIR" => value.as_str() == Some("${{ format('{0}/sccache', runner.temp) }}"),
-            "SCCACHE_CONF" => {
-                value.as_str()
-                    == Some("${{ format('{0}/sccache/sccache-config.toml', runner.temp) }}")
-            }
-            "SCCACHE_CACHED_CONF" => {
-                value.as_str()
-                    == Some("${{ format('{0}/sccache/sccache-cached-config.toml', runner.temp) }}")
-            }
-            "CARGO_REGISTRY_CACHE_DIR" => {
-                value.as_str() == Some("${{ format('{0}/cargo-registry-cache', runner.temp) }}")
-            }
-            "LEAP_LAUNCHER_CACHE_DIR" => {
-                value.as_str() == Some("${{ format('{0}/leap-launcher-cache', runner.temp) }}")
-            }
-            "LEAP_NATIVE_STAGE_CACHE_DIR" => {
-                value.as_str() == Some("${{ format('{0}/leap-native-stage-cache', runner.temp) }}")
-            }
-            "FLUTTER_SDK_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && value.as_str() == Some("${{ format('{0}/flutter-sdk-cache', runner.temp) }}")
-            }
-            "PUB_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && value.as_str() == Some("${{ format('{0}/pub-cache', runner.temp) }}")
-            }
-            "GRADLE_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && matches!(
-                        value.as_str(),
-                        Some(
-                            "${{ matrix.target == 'android' && format('{0}/gradle-cache', runner.temp) || '' }}"
-                                | "${{ format('{0}/gradle-cache', runner.temp) }}"
-                        )
-                    )
-            }
-            "ANDROID_NDK_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && matches!(
-                        value.as_str(),
-                        Some(
-                            "${{ matrix.target == 'android' && format('{0}/android-ndk-cache', runner.temp) || '' }}"
-                                | "${{ format('{0}/android-ndk-cache', runner.temp) }}"
-                        )
-                    )
-            }
-            "LEAP_LINUX_FREERDP_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && matches!(
-                        value.as_str(),
-                        Some(
-                            "${{ matrix.target == 'linux' && format('{0}/linux-freerdp-cache', runner.temp) || '' }}"
-                                | "${{ format('{0}/linux-freerdp-cache', runner.temp) }}"
-                        )
-                    )
-            }
-            "LEAP_MACOS_FREERDP_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && matches!(
-                        value.as_str(),
-                        Some(
-                            "${{ matrix.target == 'macos' && format('{0}/macos-freerdp-cache', runner.temp) || '' }}"
-                                | "${{ format('{0}/macos-freerdp-cache', runner.temp) }}"
-                        )
-                    )
-            }
-            "LEAP_MOBILE_FREERDP_CACHE_DIR" => {
-                role == CandidateRole::Produce
-                    && matches!(
-                        value.as_str(),
-                        Some(
-                            "${{ (matrix.target == 'android' || matrix.target == 'ios') && format('{0}/mobile-freerdp-cache', runner.temp) || '' }}"
-                                | "${{ format('{0}/mobile-freerdp-cache', runner.temp) }}"
-                        )
-                    )
-            }
-            "LEAP_MOBILE_SDK_ARCHIVES_DIR" => {
-                role == CandidateRole::Produce
-                    && matches!(
-                        value.as_str(),
-                        Some(
-                            "${{ (matrix.target == 'android' || matrix.target == 'ios' || matrix.target == 'macos') && format('{0}/mobile-sdk-archives', runner.temp) || '' }}"
-                                | "${{ format('{0}/mobile-sdk-archives', runner.temp) }}"
-                        )
-                    )
-            }
-            "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC_WRAPPER" | "LEAP_C_COMPILER_LAUNCHER" => {
-                value.as_str() == Some("${{ steps.sccache.outputs.wrapper || '' }}")
-            }
             _ => false,
         };
         if !accepted {
@@ -552,173 +463,6 @@ pub fn reviewed_public_candidate_exchange(
         }
         _ => None,
     }
-}
-
-pub fn reviewed_windows_sdk_cache(
-    workflow: &str,
-    job: &str,
-    definition: &Value,
-    step: &Value,
-) -> bool {
-    workflow == "release.yml"
-        && job == "windows_sdk"
-        && definition["environment"] == "downloads"
-        && definition["permissions"] == json!({"contents": "read"})
-        && step["uses"] == "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-        && matches!(
-            (step["id"].as_str(), step["with"]["key"].as_str()),
-            (
-                Some("sdk_cache"),
-                Some(
-                    "windows-native-sdk-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}"
-                ),
-            ) | (
-                Some("sccache_cache"),
-                Some(
-                    "sccache-v1-${{ runner.os }}-windows-sdk-${{ needs.resolve.outputs.source_sha }}"
-                        | "sccache-v1-${{ runner.os }}-windows-sdk-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-                ),
-            ) | (
-                Some("cargo_registry_cache"),
-                Some(
-                    "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}"
-                        | "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-                ),
-            )
-        )
-}
-
-pub fn reviewed_build_cache(workflow: &str, job: &str, definition: &Value, step: &Value) -> bool {
-    if reviewed_windows_sdk_cache(workflow, job, definition, step) {
-        return true;
-    }
-    if workflow != "release.yml"
-        || step["uses"] != "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-    {
-        return false;
-    }
-    if job == "option1_signatures"
-        && definition["environment"] == "package-signing"
-        && definition["permissions"] == json!({"contents": "read"})
-    {
-        return matches!(
-            (step["id"].as_str(), step["with"]["key"].as_str()),
-            (
-                Some("sccache_cache"),
-                Some(
-                    "sccache-v1-${{ runner.os }}-option1-signatures-${{ needs.resolve.outputs.source_sha }}"
-                        | "sccache-v1-${{ runner.os }}-option1-signatures-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-                ),
-            ) | (
-                Some("cargo_registry_cache"),
-                Some(
-                    "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}"
-                        | "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-                ),
-            )
-        );
-    }
-    if job == "publish"
-        && definition["environment"] == "public-release"
-        && definition["permissions"] == json!({"contents": "write"})
-    {
-        return matches!(
-            (step["id"].as_str(), step["with"]["key"].as_str()),
-            (
-                Some("sccache_cache"),
-                Some(
-                    "sccache-v1-${{ runner.os }}-publish-${{ needs.resolve.outputs.source_sha }}"
-                        | "sccache-v1-${{ runner.os }}-publish-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-                ),
-            ) | (
-                Some("cargo_registry_cache"),
-                Some(
-                    "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}"
-                        | "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-                ),
-            )
-        );
-    }
-    let Some(target) = (job == "verify")
-        .then_some("${{ matrix.target }}")
-        .or_else(|| track_target(job))
-    else {
-        return false;
-    };
-    let expected_permissions = if job == "verify" || job == "windows_track" {
-        json!({"contents": "read", "id-token": "write"})
-    } else {
-        json!({"contents": "read"})
-    };
-    if definition["environment"] != "downloads"
-        || (definition["permissions"] != expected_permissions
-            && definition["permissions"] != json!({"contents": "read", "id-token": "write"}))
-    {
-        return false;
-    }
-    let Some(id) = step["id"].as_str() else {
-        return false;
-    };
-    let Some(key) = step["with"]["key"].as_str() else {
-        return false;
-    };
-    (id == "sccache_cache"
-        && (key
-            == format!(
-                "sccache-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}"
-            )
-            || key
-                == format!(
-                    "sccache-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}-${{{{ github.run_id }}}}"
-                )))
-        || (id == "cargo_registry_cache"
-            && matches!(
-                key,
-                "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}"
-                    | "cargo-registry-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}-${{ github.run_id }}"
-            ))
-        || (id == "flutter_sdk_cache"
-            && key == "flutter-sdk-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}")
-        || (id == "pub_cache"
-            && (key
-                == format!(
-                    "pub-cache-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}"
-                )
-                || key
-                    == format!(
-                        "pub-cache-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}-${{{{ github.run_id }}}}"
-                    )))
-        || (id == "gradle_cache"
-            && matches!(target, "android" | "${{ matrix.target }}")
-            && (key
-                == format!(
-                    "gradle-cache-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}"
-                )
-                || key
-                    == format!(
-                        "gradle-cache-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}-${{{{ github.run_id }}}}"
-                    )))
-        || (id == "linux_freerdp_cache"
-            && matches!(target, "linux" | "${{ matrix.target }}")
-            && key
-                == format!(
-                    "linux-freerdp-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}"
-                ))
-        || (id == "android_ndk_cache"
-            && matches!(target, "android" | "${{ matrix.target }}")
-            && key == "android-ndk-v1-${{ runner.os }}-${{ needs.resolve.outputs.source_sha }}")
-        || (id == "mobile_freerdp_cache"
-            && matches!(target, "android" | "ios" | "${{ matrix.target }}")
-            && key
-                == format!(
-                    "mobile-freerdp-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}"
-                ))
-        || (id == "macos_freerdp_cache"
-            && matches!(target, "macos" | "${{ matrix.target }}")
-            && key
-                == format!(
-                    "macos-freerdp-v1-${{{{ runner.os }}}}-{target}-${{{{ needs.resolve.outputs.source_sha }}}}"
-                ))
 }
 
 fn identifier(value: &str) -> bool {
@@ -1018,12 +762,6 @@ impl Audit {
                     .insert((workflow.into(), job.into(), kind));
                 return;
             }
-            if direct
-                && self.action_active.is_empty()
-                && reviewed_build_cache(workflow, job, definition, step)
-            {
-                return;
-            }
             self.finding(workflow, job, "actions_storage_forbidden");
             return;
         }
@@ -1036,6 +774,7 @@ impl Audit {
                     | "actions/setup-java"
                     | "actions/setup-go"
                     | "actions/setup-dotnet"
+                    | "ruby/setup-ruby"
             )
         {
             self.finding(workflow, job, "action_not_reviewed");
@@ -1057,6 +796,9 @@ impl Audit {
             }
             "actions/setup-java" | "actions/setup-python" if !absent_or_empty(get("cache")) => {
                 self.finding(workflow, job, "actions_storage_forbidden")
+            }
+            "ruby/setup-ruby" if !disabled(get("bundler-cache")) => {
+                self.finding(workflow, job, "implicit_cache_forbidden")
             }
             "actions/checkout" if get("lfs").is_some() && !disabled(get("lfs")) => {
                 self.finding(workflow, job, "lfs_forbidden")

@@ -1134,14 +1134,8 @@ fn all_release_evidence_is_encrypted_and_retained_through_selected_private_stora
                     candidate_exchanges.insert((name.as_str().unwrap(), kind));
                 }
                 assert!(
-                    !action.starts_with("actions/cache")
-                        || leap_release_launcher::runner_policy::reviewed_build_cache(
-                            "release.yml",
-                            name.as_str().unwrap(),
-                            &definition,
-                            &serde_json::to_value(step).unwrap(),
-                        ),
-                    "{name:?}: forbidden Actions storage"
+                    !action.starts_with("actions/cache"),
+                    "{name:?}: forbidden Actions cache storage"
                 );
             }
             let env = &step["env"];
@@ -1497,5 +1491,86 @@ fn run_test_input_gates_verify_contracts_uniformly() {
                 "{track_name}:{name} must be gated by inputs.run_test"
             );
         }
+    }
+}
+
+#[test]
+fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
+    let dir = repository().join(".github/workflows");
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("yml") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let doc: Value = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for (job_name, job) in doc["jobs"].as_mapping().unwrap() {
+            for step in steps(job) {
+                if let Some(action) = step["uses"].as_str() {
+                    assert!(
+                        !action.starts_with("actions/cache"),
+                        "{name}:{job_name:?} must not use actions/cache"
+                    );
+                }
+                if let Some(script) = step["run"].as_str() {
+                    assert!(
+                        !script.contains("${{"),
+                        "{name}:{job_name:?} must pass workflow expressions via env: instead of run:"
+                    );
+                    assert!(
+                        !script.contains("chmod u+s /usr/bin/bwrap"),
+                        "{name}:{job_name:?} must not make bwrap setuid-root"
+                    );
+                    assert!(
+                        !script.contains("kernel.apparmor_restrict_unprivileged_userns=0"),
+                        "{name}:{job_name:?} must not globally disable AppArmor userns restrictions"
+                    );
+                }
+            }
+        }
+    }
+
+    let run_sh = read("ci/native-release/run.sh");
+    assert!(!run_sh.contains("LEAP_LAUNCHER_CACHE_DIR"));
+    let launch_rs = read("ci/native-release/src/launch.rs");
+    assert!(!launch_rs.contains("stage_cache_entry"));
+    assert!(!launch_rs.contains("restored_from_cache"));
+    assert!(!launch_rs.contains("sync_cargo_registry"));
+    assert!(!launch_rs.contains("CARGO_REGISTRY_CACHE_DIR"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir_str = temp.path().to_string_lossy().into_owned();
+    let parent = leap_release_launcher::Environment::from([
+        ("PATH".into(), "/usr/bin".into()),
+        ("SCCACHE_DIR".into(), dir_str.clone()),
+        ("SCCACHE_CONF".into(), format!("{dir_str}/conf.toml")),
+        ("SCCACHE_CACHED_CONF".into(), format!("{dir_str}/conf.toml")),
+        ("CARGO_REGISTRY_CACHE_DIR".into(), dir_str.clone()),
+        ("LEAP_LAUNCHER_CACHE_DIR".into(), dir_str.clone()),
+        ("LEAP_NATIVE_STAGE_CACHE_DIR".into(), dir_str.clone()),
+        ("FLUTTER_SDK_CACHE_DIR".into(), dir_str.clone()),
+        ("PUB_CACHE_DIR".into(), dir_str.clone()),
+        ("RUSTC_WRAPPER".into(), "sccache".into()),
+        ("CARGO_BUILD_RUSTC_WRAPPER".into(), "sccache".into()),
+        ("LEAP_C_COMPILER_LAUNCHER".into(), "sccache".into()),
+    ]);
+    let cleaned = leap_release_launcher::clean_environment(&parent);
+    for forbidden in [
+        "SCCACHE_DIR",
+        "SCCACHE_CONF",
+        "SCCACHE_CACHED_CONF",
+        "CARGO_REGISTRY_CACHE_DIR",
+        "LEAP_LAUNCHER_CACHE_DIR",
+        "LEAP_NATIVE_STAGE_CACHE_DIR",
+        "FLUTTER_SDK_CACHE_DIR",
+        "PUB_CACHE_DIR",
+        "RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "LEAP_C_COMPILER_LAUNCHER",
+    ] {
+        assert!(
+            !cleaned.contains_key(forbidden),
+            "clean_environment must strip {forbidden}"
+        );
     }
 }

@@ -105,18 +105,169 @@ export const SELF_HOSTED_LEAK_PATTERNS = Object.freeze([
   },
   { label: 'Cloudflare API token variable', regex: /CLOUDFLARE_API_TOKEN/ },
   {
-    label: 'private dev domain',
-    regex: new RegExp('\\bphslc\\.' + 'com\\b', 'i'),
+    label: 'private RFC1918 IPv4 address',
+    regex: /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/,
   },
   {
-    label: 'internal cluster name',
-    regex: new RegExp('\\bmy' + 'k3s\\b', 'i'),
+    label: 'internal local cluster or dev domain',
+    regex: /\b[a-z0-9-]+\.(?:local|internal|lan|home\.arpa|k3s\.local)\b/i,
   },
   {
     label: 'developer workstation path',
-    regex: new RegExp('/home/' + 'kevin\\b', 'i'),
+    regex: /(?:\/home\/(?!runner\b|ubuntu\b|user\b|app\b|leap\b|leapterm\b)[a-z_][a-z0-9_-]{1,31}\/|\/Users\/(?!runner\b|Shared\b|user\b)[A-Za-z0-9._-]{1,31}\/|C:\\Users\\(?!runneradmin\b|Public\b|Default\b)[A-Za-z0-9._-]{1,31}\\)/i,
   },
 ]);
+
+export const PINNED_WRANGLER_VERSION = '4.131.1';
+
+const SENSITIVE_JSON_KEY_REGEX =
+  /(?:KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE|PRIVATE|CERT|ISSUER|PROFILE|API_KEY|CLIENT_EMAIL|BASE64|CREDENTIAL|AUTH)/i;
+
+export function maskGithubSecretValue(value, env = process.env) {
+  if (String(env?.GITHUB_ACTIONS || '').trim() !== 'true') {
+    return;
+  }
+  const raw = String(value ?? '');
+  if (!raw) {
+    return;
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length >= 4) {
+      console.log(`::add-mask::${trimmed}`);
+    }
+  }
+}
+
+export function maskSensitiveJsonObject(obj, env = process.env) {
+  if (
+    String(env?.GITHUB_ACTIONS || '').trim() !== 'true' ||
+    !obj ||
+    typeof obj !== 'object'
+  ) {
+    return;
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    if (typeof value === 'string') {
+      if (SENSITIVE_JSON_KEY_REGEX.test(key)) {
+        maskGithubSecretValue(value, env);
+      }
+    } else if (value && typeof value === 'object') {
+      maskSensitiveJsonObject(value, env);
+    }
+  }
+}
+
+export function buildWranglerEnv({
+  accountId = process.env.CLOUDFLARE_ACCOUNT_ID || '',
+  apiToken = process.env.CLOUDFLARE_API_TOKEN || '',
+  env = process.env,
+} = {}) {
+  const minimal = {
+    WRANGLER_SEND_METRICS: 'false',
+  };
+  for (const key of [
+    'PATH',
+    'HOME',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'SYSTEMROOT',
+    'COMSPEC',
+    'USERPROFILE',
+  ]) {
+    if (env?.[key] !== undefined && env[key] !== '') {
+      minimal[key] = env[key];
+    }
+  }
+  if (apiToken) {
+    minimal.CLOUDFLARE_API_TOKEN = apiToken;
+  }
+  if (accountId) {
+    minimal.CLOUDFLARE_ACCOUNT_ID = accountId;
+  }
+  return minimal;
+}
+
+export function buildRolloutBaseEnv(kubeconfigPath, env = process.env) {
+  const minimal = {
+    KUBECONFIG: kubeconfigPath,
+    WRANGLER_SEND_METRICS: 'false',
+  };
+  for (const key of [
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'SYSTEMROOT',
+    'SYSTEMDRIVE',
+    'WINDIR',
+    'COMSPEC',
+    'USERPROFILE',
+    'LANG',
+    'LC_ALL',
+    'XDG_CACHE_HOME',
+    'XDG_CONFIG_HOME',
+    'RUNNER_TEMP',
+    'GITHUB_ACTIONS',
+    'GITHUB_REPOSITORY',
+    'GITHUB_SHA',
+    'GITHUB_RUN_ID',
+    'GITHUB_RUN_ATTEMPT',
+    'DOCKER_CONFIG',
+    'CLOUDFLARE_API_TOKEN',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'LEAP_GATEWAY_SOURCE_IMAGE',
+    'ADMIN_OPERATOR_ROLES',
+    'PROMOTE_GHCR_REGISTRY',
+    'PROMOTE_API_ORIGIN',
+    'PROMOTE_STAGING_API_ORIGIN',
+    'PROMOTE_CLOUD_ORIGIN',
+    'PROMOTE_STAGING_CLOUD_ORIGIN',
+    'PROMOTE_K3S_NAMESPACE',
+    'PROMOTE_K3S_DEPLOYMENT',
+    'PROMOTE_K3S_STAGING_DEPLOYMENT',
+  ]) {
+    if (env?.[key] !== undefined && env[key] !== '') {
+      minimal[key] = env[key];
+    }
+  }
+  return minimal;
+}
+
+function buildAppleToolEnv(keyDir, env = process.env) {
+  const minimal = {
+    API_PRIVATE_KEYS_DIR: keyDir,
+  };
+  for (const key of [
+    'PATH',
+    'HOME',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'DEVELOPER_DIR',
+    'SDKROOT',
+    'LANG',
+    'LC_ALL',
+  ]) {
+    if (env?.[key] !== undefined && env[key] !== '') {
+      minimal[key] = env[key];
+    }
+  }
+  return minimal;
+}
+
+function configuredForbiddenLeakLiterals(env = process.env) {
+  const raw = String(env?.PROMOTE_FORBIDDEN_LEAK_LITERALS || '').trim();
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length >= 3);
+}
 
 function normalizeMultilineField(value, separator = '\n\n') {
   if (Array.isArray(value)) {
@@ -345,6 +496,12 @@ export function scanBufferForLeaks(buffer, relativePath) {
       findings.push(`${relativePath}: leaked ${rule.label}`);
     }
   }
+  const lowerText = text.toLowerCase();
+  for (const literal of configuredForbiddenLeakLiterals()) {
+    if (lowerText.includes(literal.toLowerCase())) {
+      findings.push(`${relativePath}: leaked configured private literal`);
+    }
+  }
   return findings;
 }
 
@@ -384,6 +541,8 @@ export function sanitizePublicLogText(value) {
     .replace(/(--apiKey\s+)\S+/g, '$1[redacted]')
     .replace(/(--apiIssuer\s+)\S+/g, '$1[redacted]')
     .replace(/(--sign\s+)(?:"[^"]+"|\S+)/g, '$1[redacted]')
+    .replace(/(\s-[Pp]\s+)(?:"[^"]+"|'[^']+'|\S+)/g, '$1[redacted]')
+    .replace(/(\s-s\s+)(?:"[^"]+"|'[^']+'|\S+)/g, '$1[redacted]')
     .replace(
       /\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g,
       '[redacted-token]',
@@ -1341,6 +1500,8 @@ export function mergeAppleSigningConfig(
   }
   const base = trimmedBase ? JSON.parse(trimmedBase) : {};
   const overrides = JSON.parse(trimmedApple);
+  maskSensitiveJsonObject(base);
+  maskSensitiveJsonObject(overrides);
   for (const [key, value] of Object.entries(overrides || {})) {
     if (typeof value === 'string' && value.trim()) {
       base[key] = value.trim();
@@ -1355,20 +1516,21 @@ export async function verifyAppleStoreAccess({
   fetchImpl = fetch,
 }) {
   const signing = JSON.parse(appleSigningConfigJson || '{}');
+  maskSensitiveJsonObject(signing);
   const keyId = String(signing.APP_STORE_CONNECT_KEY_ID || '').trim();
   const issuerId = String(signing.APP_STORE_CONNECT_ISSUER_ID || '').trim();
-  if (process.env.GITHUB_ACTIONS === 'true') {
-    if (keyId) console.log(`::add-mask::${keyId}`);
-    if (issuerId) console.log(`::add-mask::${issuerId}`);
-  }
+  maskGithubSecretValue(keyId);
+  maskGithubSecretValue(issuerId);
   const apiKeyBase64 = String(
     signing.APP_STORE_CONNECT_API_KEY_BASE64 || '',
   ).trim();
+  maskGithubSecretValue(apiKeyBase64);
   const jwt = createAppStoreConnectJwt({
     keyId,
     issuerId,
     privateKeyBase64: apiKeyBase64,
   });
+  maskGithubSecretValue(jwt);
   const url = `https://api.appstoreconnect.apple.com/v1/apps?filter[bundleId]=${encodeURIComponent(appBundleId)}`;
   const res = await fetchImpl(url, {
     headers: {
@@ -1402,6 +1564,7 @@ export async function verifyGooglePlayStoreAccess({
   fetchImpl = fetch,
 }) {
   const key = JSON.parse(serviceAccountJson || '{}');
+  maskSensitiveJsonObject(key);
   if (
     key.type !== 'service_account' ||
     !key.client_email ||
@@ -1697,20 +1860,21 @@ export async function promoteAppleToAppStoreConnect({
     );
   }
   const signing = JSON.parse(appleSigningConfigJson || '{}');
+  maskSensitiveJsonObject(signing);
   const keyId = String(signing.APP_STORE_CONNECT_KEY_ID || '').trim();
   const issuerId = String(signing.APP_STORE_CONNECT_ISSUER_ID || '').trim();
-  if (process.env.GITHUB_ACTIONS === 'true') {
-    if (keyId) console.log(`::add-mask::${keyId}`);
-    if (issuerId) console.log(`::add-mask::${issuerId}`);
-  }
+  maskGithubSecretValue(keyId);
+  maskGithubSecretValue(issuerId);
   const apiKeyBase64 = String(
     signing.APP_STORE_CONNECT_API_KEY_BASE64 || '',
   ).trim();
+  maskGithubSecretValue(apiKeyBase64);
   const jwt = createAppStoreConnectJwt({
     keyId,
     issuerId,
     privateKeyBase64: apiKeyBase64,
   });
+  maskGithubSecretValue(jwt);
 
   const ascRequest = async (endpoint, method = 'GET', body = null, retries = 3) => {
     const url = new URL(endpoint, 'https://api.appstoreconnect.apple.com');
@@ -1854,6 +2018,8 @@ export async function promoteAppleToAppStoreConnect({
                   signing[`${certificatePrefix}_CERTIFICATE_PASSWORD`] ?? '',
                 )
               : '';
+            maskGithubSecretValue(certBase64);
+            maskGithubSecretValue(certPassword);
 
             if (certBase64) {
               const p12Path = path.join(keyDir, 'ios_distribution.p12');
@@ -1862,6 +2028,7 @@ export async function promoteAppleToAppStoreConnect({
               });
               tempKeychain = path.join(keyDir, 'ios-dist.keychain-db');
               const kcPass = crypto.randomBytes(24).toString('hex');
+              maskGithubSecretValue(kcPass);
               try {
                 execFileImpl(
                   'security',
@@ -1954,6 +2121,30 @@ export async function promoteAppleToAppStoreConnect({
               );
 
               if (fs.existsSync(appFrameworkPath)) {
+                try {
+                  execFileImpl(
+                    'codesign',
+                    [
+                      '-f',
+                      '-s',
+                      signingIdentity,
+                      '--keychain',
+                      tempKeychain,
+                      '--preserve-metadata=identifier,flags',
+                      appFrameworkPath,
+                    ],
+                    { stdio: 'pipe' },
+                  );
+                } catch (err) {
+                  throw new Error(
+                    sanitizePublicLogText(
+                      err instanceof Error ? err.message : String(err),
+                    ),
+                  );
+                }
+              }
+
+              try {
                 execFileImpl(
                   'codesign',
                   [
@@ -1962,26 +2153,18 @@ export async function promoteAppleToAppStoreConnect({
                     signingIdentity,
                     '--keychain',
                     tempKeychain,
-                    '--preserve-metadata=identifier,flags',
-                    appFrameworkPath,
+                    '--preserve-metadata=identifier,entitlements,flags,runtime',
+                    runnerAppPath,
                   ],
                   { stdio: 'pipe' },
                 );
+              } catch (err) {
+                throw new Error(
+                  sanitizePublicLogText(
+                    err instanceof Error ? err.message : String(err),
+                  ),
+                );
               }
-
-              execFileImpl(
-                'codesign',
-                [
-                  '-f',
-                  '-s',
-                  signingIdentity,
-                  '--keychain',
-                  tempKeychain,
-                  '--preserve-metadata=identifier,entitlements,flags,runtime',
-                  runnerAppPath,
-                ],
-                { stdio: 'pipe' },
-              );
 
               try {
                 execFileImpl(
@@ -1994,7 +2177,9 @@ export async function promoteAppleToAppStoreConnect({
                 );
               } catch (e) {
                 console.warn(
-                  `Warning: codesign verification warning: ${e.message}`,
+                  `Warning: codesign verification warning: ${sanitizePublicLogText(
+                    e instanceof Error ? e.message : String(e),
+                  )}`,
                 );
               }
 
@@ -2057,6 +2242,8 @@ export async function promoteAppleToAppStoreConnect({
         const certPassword = certificatePrefix
           ? String(signing[`${certificatePrefix}_CERTIFICATE_PASSWORD`] ?? '')
           : '';
+        maskGithubSecretValue(certBase64);
+        maskGithubSecretValue(certPassword);
         if (certBase64) {
           const p12Path = path.join(keyDir, 'installer.p12');
           fs.writeFileSync(p12Path, Buffer.from(certBase64, 'base64'), {
@@ -2064,6 +2251,7 @@ export async function promoteAppleToAppStoreConnect({
           });
           tempKeychain = path.join(keyDir, 'installer.keychain-db');
           const kcPass = crypto.randomBytes(24).toString('hex');
+          maskGithubSecretValue(kcPass);
           try {
             execFileImpl(
               'security',
@@ -2148,10 +2336,7 @@ export async function promoteAppleToAppStoreConnect({
             issuerId,
           ],
           {
-            env: {
-              ...process.env,
-              API_PRIVATE_KEYS_DIR: keyDir,
-            },
+            env: buildAppleToolEnv(keyDir),
             stdio: 'pipe',
           },
         );
@@ -2526,6 +2711,7 @@ export async function promoteAndroidToPlayStore({
     throw new Error('Google Play promotion requires verified aabPath');
   }
   const key = JSON.parse(serviceAccountJson || '{}');
+  maskSensitiveJsonObject(key);
   if (
     key.type !== 'service_account' ||
     !key.client_email ||
@@ -2999,7 +3185,7 @@ export function executeEnvironmentRollout({
     const kubeconfigPath = path.join(tempKubeconfigDir, 'config');
     fs.writeFileSync(kubeconfigPath, kubeconfigBytes, { mode: 0o600, flag: 'wx' });
     fs.chmodSync(kubeconfigPath, 0o600);
-    const rolloutEnv = { ...process.env, KUBECONFIG: kubeconfigPath };
+    const rolloutEnv = buildRolloutBaseEnv(kubeconfigPath, process.env);
 
     if (!resolvedRoot) {
       if (!privateToken) {
@@ -3191,7 +3377,8 @@ const CDN_SECRET_OR_PRIVATE_PATTERNS = [
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[ \t]*(?:\r?\n|\\n|\\r\\n)(?:[ \t]*(?:(?:Proc-Type|DEK-Info):[^\r\n\\]{1,256})?(?:\r?\n|\\n|\\r\\n)){0,4}[ \t]*[A-Za-z0-9+/]{16}/,
   /\b(?:tools\/release-artifacts\/|core\/crates\/|app\/lib\/|app\/hook\/|CLOUDFLARE_API_TOKEN|DIAGNOSTICS_PRIVATE_KEY)\b/,
   /# proto-file: leapterm\/api\/v1\/system_config\.proto/,
-  /\b(?:192\.168\.8\.35|prod-web-01|prod-db-01|subject-demo|tenant-demo|fake-session)\b/,
+  /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/,
+  /\b(?:prod-web-01|prod-db-01|subject-demo|tenant-demo|fake-session)\b/,
 ];
 
 function scanStagedCdnAsset(relPath, rawBytes) {
@@ -3215,6 +3402,14 @@ function scanStagedCdnAsset(relPath, rawBytes) {
     if (pattern.test(text)) {
       throw new Error(
         `Private, secret, or source-map material detected in CDN asset (${relPath}): matched ${pattern}`,
+      );
+    }
+  }
+  const lowerText = text.toLowerCase();
+  for (const literal of configuredForbiddenLeakLiterals()) {
+    if (lowerText.includes(literal.toLowerCase())) {
+      throw new Error(
+        `Configured private literal detected in CDN asset (${relPath})`,
       );
     }
   }
@@ -3661,12 +3856,13 @@ export async function deployCompiledWebCdnAssets({
       version,
       buildNumber,
     });
+    const wranglerEnv = buildWranglerEnv({ accountId, apiToken });
     try {
       execFileImpl(
         'npx',
         [
           '--yes',
-          'wrangler',
+          `wrangler@${PINNED_WRANGLER_VERSION}`,
           'pages',
           'deploy',
           resolvedDist,
@@ -3676,7 +3872,7 @@ export async function deployCompiledWebCdnAssets({
         ],
         {
           cwd: os.tmpdir(),
-          env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
+          env: wranglerEnv,
           stdio: 'pipe',
         },
       );
@@ -3954,10 +4150,24 @@ export async function promoteRelease({
   if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(normalizedVersion)) {
     throw new Error(`Invalid version: ${version}`);
   }
-  if (publishGithubRelease && !publicToken) {
-    throw new Error('GH_TOKEN is required to publish public release');
+  const effectivePublicToken =
+    githubToken && (!publicToken || publicToken === privateToken)
+      ? githubToken
+      : publicToken || githubToken || '';
+  if (publishGithubRelease && !effectivePublicToken) {
+    throw new Error('GITHUB_TOKEN (or GH_TOKEN) is required to publish public release');
+  }
+  if (
+    publishGithubRelease &&
+    privateToken &&
+    effectivePublicToken === privateToken
+  ) {
+    throw new Error(
+      'Public release publication must use GITHUB_TOKEN rather than PRIVATE_RELEASE_TOKEN',
+    );
   }
   const signingConfig = JSON.parse(signingConfigJson || '{}');
+  maskSensitiveJsonObject(signingConfig);
   const { privateKeyBase64 } = resolveGpgSigningCredentials(signingConfig);
   if (publishGithubRelease && !privateKeyBase64) {
     throw new Error(
@@ -4160,6 +4370,17 @@ export async function promoteRelease({
         stagingLinks = merged.stagingLinks;
         stagingProvenance = merged.stagingProvenance;
         assetsByName = merged.assetsByName;
+      }
+    }
+
+    const resolvedSourceSha = String(stagingProvenance?.source_sha || '').trim();
+    if (/^[0-9a-f]{40}$/i.test(resolvedSourceSha)) {
+      maskGithubSecretValue(resolvedSourceSha);
+      const sourceShaOutPath = String(process.env.PROMOTE_SOURCE_SHA_OUT || '').trim();
+      if (sourceShaOutPath) {
+        fs.writeFileSync(sourceShaOutPath, `${resolvedSourceSha.toLowerCase()}\n`, {
+          mode: 0o600,
+        });
       }
     }
 
@@ -4382,7 +4603,7 @@ export async function promoteRelease({
         {
           headers: {
             Accept: 'application/vnd.github+json',
-            Authorization: `Bearer ${publicToken}`,
+            Authorization: `Bearer ${effectivePublicToken}`,
             'X-GitHub-Api-Version': '2022-11-28',
             'User-Agent': 'leapterm-release-promoter',
           },
@@ -4391,7 +4612,7 @@ export async function promoteRelease({
       if (existingRes.status === 404) {
         const createRes = await githubRequest(
           `https://api.github.com/repos/${publicRepo}/releases`,
-          publicToken,
+          effectivePublicToken,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -4411,7 +4632,7 @@ export async function promoteRelease({
         for (const existingAsset of publicRelease.assets || []) {
           await githubRequest(
             `https://api.github.com/repos/${publicRepo}/releases/assets/${existingAsset.id}`,
-            publicToken,
+            effectivePublicToken,
             { method: 'DELETE' },
           );
         }
@@ -4430,7 +4651,7 @@ export async function promoteRelease({
         const data = fs.readFileSync(filePath);
         await githubRequest(
           `${uploadBase}?name=${encodeURIComponent(fileName)}`,
-          publicToken,
+          effectivePublicToken,
           {
             method: 'POST',
             headers: {
@@ -4444,7 +4665,7 @@ export async function promoteRelease({
 
       await githubRequest(
         `https://api.github.com/repos/${publicRepo}/releases/${publicRelease.id}`,
-        publicToken,
+        effectivePublicToken,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -4466,7 +4687,7 @@ export async function promoteRelease({
         const keepReleasesCount = Number(process.env.PROMOTE_KEEP_RELEASES || 3);
         const publicPrune = await pruneGithubReleases({
           repo: publicRepo,
-          token: publicToken,
+          token: effectivePublicToken,
           keepReleases: keepReleasesCount,
           currentTag: tag,
           isStagingRepo: false,
@@ -4822,7 +5043,11 @@ if (
     const isStagingRepo = cliArgs.includes('--staging-repo');
     const token = isStagingRepo
       ? process.env.PRIVATE_RELEASE_TOKEN || process.env.GH_TOKEN || ''
-      : process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.PRIVATE_RELEASE_TOKEN || '';
+      : process.env.GITHUB_TOKEN ||
+        (process.env.GH_TOKEN &&
+        process.env.GH_TOKEN !== process.env.PRIVATE_RELEASE_TOKEN
+          ? process.env.GH_TOKEN
+          : '');
     pruneGithubReleases({
       repo,
       token,
@@ -4852,7 +5077,12 @@ if (
       runId: process.env.PROMOTE_RUN_ID || '',
       proof: process.env.PROMOTE_PROOF || '',
       privateToken: process.env.PRIVATE_RELEASE_TOKEN,
-      publicToken: process.env.GH_TOKEN,
+      publicToken:
+        process.env.GITHUB_TOKEN ||
+        (process.env.GH_TOKEN &&
+        process.env.GH_TOKEN !== process.env.PRIVATE_RELEASE_TOKEN
+          ? process.env.GH_TOKEN
+          : ''),
       githubToken: process.env.GITHUB_TOKEN || '',
       dockerHubUsername: process.env.DOCKER_HUB_USERNAME || '',
       dockerHubPatReadWrite: process.env.DOCKER_HUB_PAT_READ_WRITE || '',

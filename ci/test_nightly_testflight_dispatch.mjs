@@ -860,4 +860,71 @@ test('nightly-testflight.yml runs all 13 pre-release CI stages before dispatch w
   assert.match(content, /needs\.source_ci_gate\.result == 'success'/);
   assert.match(content, /bash ci\/native-release\/run\.sh pre-release-ci/);
   assert.match(content, /bash ci\/native-release\/run\.sh retain-nightly-diagnostics/);
+  assert.match(content, /Required Reviewers/i);
+  assert.match(content, /NIGHTLY_SCHEDULE_DISABLED/);
+});
+
+test('nightly-testflight-dispatch masks APPLE_CONFIG sub-fields, never logs source_sha verbatim, and scrubs gh env', async () => {
+  const sourceSha = 'f'.repeat(40);
+  const builderSha = 'b'.repeat(40);
+  const catalogSha256 = 'c'.repeat(64);
+  const apiKeyBase64 = generateTestEs256KeyBase64();
+  const fp = computeNightlyGateFingerprint({ sourceSha, builderSha, catalogSha256 });
+
+  const prevLog = console.log;
+  const logs = [];
+  console.log = (...args) => logs.push(args.join(' '));
+  let capturedGh = null;
+  try {
+    await runNightlyDispatch({
+      env: {
+        GITHUB_ACTIONS: 'true',
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        GITHUB_SHA: builderSha,
+        GH_TOKEN: 'ghs_dispatch_only',
+        APPLE_CONFIG: JSON.stringify({
+          APP_STORE_CONNECT_KEY_ID: 'MASKKEY123',
+          APP_STORE_CONNECT_ISSUER_ID: 'MASKISS456',
+          APP_STORE_CONNECT_API_KEY_BASE64: apiKeyBase64,
+        }),
+        REQUIRE_SOURCE_CI_GATE: 'true',
+        VERIFIED_SOURCE_SHA: sourceSha,
+        VERIFIED_CATALOG_SHA256: catalogSha256,
+        VERIFIED_GATE_FINGERPRINT: fp,
+        SOURCE_CI_GATE_RESULT: 'success',
+        SOURCE_CI_ALREADY_VERIFIED: 'false',
+      },
+      fetchImpl: async (url, options = {}) => {
+        const u = String(url);
+        if (options.method === 'HEAD') return { ok: true, status: 200, headers: new Map() };
+        if (u.includes('api.appstoreconnect.apple.com')) {
+          return { ok: true, status: 200, async json() { return { data: [{ attributes: { version: '80' } }], included: [] }; } };
+        }
+        if (u.includes('/releases')) return { ok: true, status: 200, async json() { return []; } };
+        if (u.includes('/actions/workflows/release.yml/runs')) {
+          return { ok: true, status: 200, async json() { return { workflow_runs: [] }; } };
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+      execFileImpl: (cmd, args, opts) => {
+        capturedGh = { cmd, args, env: opts.env };
+      },
+      argv: ['node', 'nightly-testflight-dispatch.mjs'],
+    });
+  } finally {
+    console.log = prevLog;
+  }
+
+  assert.ok(logs.includes('::add-mask::MASKKEY123'));
+  assert.ok(logs.includes('::add-mask::MASKISS456'));
+  assert.ok(logs.includes(`::add-mask::${sourceSha}`));
+  const visibleLogs = logs.filter((l) => !l.startsWith('::add-mask::'));
+  for (const line of visibleLogs) {
+    assert.ok(!line.includes(sourceSha), `Public log leaked private source_sha verbatim: ${line}`);
+  }
+  assert.ok(visibleLogs.some((l) => l.includes('source_sha=[redacted]')));
+  assert.ok(capturedGh.args.includes(`source_sha=${sourceSha}`));
+  assert.equal(capturedGh.env.GH_TOKEN, 'ghs_dispatch_only');
+  assert.equal(capturedGh.env.APPLE_CONFIG, undefined);
+  assert.equal(capturedGh.env.APP_STORE_CONNECT_API_KEY_BASE64, undefined);
 });
