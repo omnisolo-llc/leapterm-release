@@ -3294,7 +3294,7 @@ test('sanitizePublicLogText, syncAppleInternalTesters masking, and install.sh le
     ),
   );
   assert.ok(
-    scanBufferForLeaks(Buffer.from('DIR="/home/alice/work"\n'), 'env.sh').some((f) =>
+    scanBufferForLeaks(Buffer.from(`DIR="${['/home', 'alice', 'work'].join('/')}"\n`), 'env.sh').some((f) =>
       f.includes('developer workstation path'),
     ),
   );
