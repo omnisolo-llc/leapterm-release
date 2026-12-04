@@ -97,14 +97,16 @@ jobs:
             echo "Skipping ${MATRIX_ARCH} (not in ${INPUT_ARCHITECTURES})"
             exit 0
           fi
-          WORK_ROOT="$(mktemp -d "${RUNNER_TEMP}/leap-agent-build-XXXXXX")"
+          WORK_ROOT="$(realpath -e "$(mktemp -d "${RUNNER_TEMP}/leap-agent-build-XXXXXX")")"
           chmod 700 "$WORK_ROOT"
           trap 'rm -rf "$WORK_ROOT"' EXIT
+          TMP_DIR="$(realpath -m "$WORK_ROOT/tmp")"
           SRC_DIR="$(realpath -m "$WORK_ROOT/source")"
           OUT_DIR="$(realpath -m "$WORK_ROOT/out")"
           PKG_WORK="$(realpath -m "$WORK_ROOT/pkg-work")"
           FREERDP_PREFIX="$(realpath -m "$WORK_ROOT/freerdp")"
-          mkdir -p "$PKG_WORK"
+          mkdir -p "$TMP_DIR" "$PKG_WORK"
+          export TMPDIR="$TMP_DIR"
 
           git init -q "$SRC_DIR"
           git -C "$SRC_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"

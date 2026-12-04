@@ -4043,6 +4043,10 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
       wfSrc.includes('env GITHUB_SHA="$RESOLVED_SHA"'),
       'publish-agent-repo.yml must pass resolved source SHA to prepare-freerdp.sh',
     );
+    assert.ok(
+      wfSrc.includes('export TMPDIR="$TMP_DIR"'),
+      'publish-agent-repo.yml must export canonical TMPDIR for prepare-freerdp.sh',
+    );
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
