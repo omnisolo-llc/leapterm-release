@@ -4036,9 +4036,12 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
     assert.ok(!wfSrc.includes('actions/download-artifact'), 'publish-agent-repo.yml must not use actions/download-artifact');
     assert.ok(wfSrc.includes('environment: downloads'));
     assert.ok(wfSrc.includes('environment: package-signing'));
-    for (const pkg of ['libcups2-dev', 'libclang-dev', 'libsecret-1-dev', 'liblzma-dev', 'binutils', 'debhelper']) {
+    for (const pkg of ['libcups2-dev', 'libclang-dev', 'libsecret-1-dev', 'liblzma-dev', 'binutils', 'debhelper', 'musl-tools', 'bubblewrap', 'tmux']) {
       assert.ok(wfSrc.includes(pkg), `publish-agent-repo.yml must install ${pkg} for FreeRDP and Linux agent builds`);
     }
+    assert.ok(wfSrc.includes('x86_64-unknown-linux-musl'), 'publish-agent-repo.yml must add x86_64 MUSL target');
+    assert.ok(wfSrc.includes('aarch64-unknown-linux-musl'), 'publish-agent-repo.yml must add aarch64 MUSL target');
+    assert.ok(wfSrc.includes('LEAP_SKIP_DEMO_SANDBOX_SMOKE=1'), 'publish-agent-repo.yml must skip Docker demo sandbox smoke');
     assert.ok(
       wfSrc.includes('env GITHUB_SHA="$RESOLVED_SHA"'),
       'publish-agent-repo.yml must pass resolved source SHA to prepare-freerdp.sh',
