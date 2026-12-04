@@ -4050,6 +4050,10 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
       wfSrc.includes('export TMPDIR="$TMP_DIR"'),
       'publish-agent-repo.yml must export canonical TMPDIR for prepare-freerdp.sh',
     );
+    assert.ok(
+      wfSrc.includes('LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}'),
+      'publish-agent-repo.yml must pass LEAPTERM_VPN_PROVIDER_PUBLIC_KEY repo variable for client_ffi_environment',
+    );
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
