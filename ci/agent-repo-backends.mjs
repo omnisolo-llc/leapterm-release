@@ -401,16 +401,29 @@ export function archiveSignedRepoPlan({ bundlePath, workDir, plan }) {
     path.join(bundleRoot, 'upload-plan.json'),
     `${JSON.stringify({ schema: 1, files: records }, null, 2)}\n`,
   );
-  execFileSync('tar', ['-czf', path.basename(bundlePath), '-C', bundleRoot, '.'], {
-    cwd: path.dirname(bundlePath),
-    stdio: 'pipe',
-  });
+  const fd = fs.openSync(bundlePath, 'w');
+  try {
+    execFileSync('tar', ['-cz', '-f', '-', '.'], {
+      cwd: bundleRoot,
+      stdio: ['ignore', fd, 'pipe'],
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
   return records;
 }
 
 export function loadSignedRepoBundle({ bundlePath, extractDir }) {
   fs.mkdirSync(extractDir, { recursive: true });
-  execFileSync('tar', ['-xzf', bundlePath, '-C', extractDir], { stdio: 'pipe' });
+  const fd = fs.openSync(bundlePath, 'r');
+  try {
+    execFileSync('tar', ['-xz', '-f', '-'], {
+      cwd: extractDir,
+      stdio: [fd, 'ignore', 'pipe'],
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
   const manifest = JSON.parse(fs.readFileSync(path.join(extractDir, 'upload-plan.json'), 'utf8'));
   if (manifest.schema !== 1 || !Array.isArray(manifest.files) || manifest.files.length === 0) {
     throw new Error('Invalid signed repository bundle manifest');
