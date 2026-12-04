@@ -4060,9 +4060,244 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
       wfSrc.includes('LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}'),
       'publish-agent-repo.yml must pass LEAPTERM_VPN_PROVIDER_PUBLIC_KEY repo variable for client_ffi_environment',
     );
+    assert.ok(
+      wfSrc.includes('AGENT_STORAGE_CONFIG: ${{ secrets.OMNI_AGENT_STORAGE_CONFIG }}'),
+      'publish-agent-repo.yml must pass OMNI_AGENT_STORAGE_CONFIG fallback secret',
+    );
+    assert.ok(
+      wfSrc.includes('-u AGENT_STORAGE_CONFIG'),
+      'publish-agent-repo.yml must unset AGENT_STORAGE_CONFIG before build-agent-candidate',
+    );
+    assert.ok(
+      wfSrc.includes('CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}') &&
+        wfSrc.includes('CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}'),
+      'publish-agent-repo.yml publish_linux_repo must accept Cloudflare R2 API credentials',
+    );
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('publish-agent-repo.mjs handles github-release-assets STORAGE_CONFIG without S3_ENDPOINT and preserves signed bundles or publishes via Cloudflare R2 REST API', async () => {
+  const pub = await import('./publish-agent-repo.mjs');
+  const releases = [];
+  const assetsById = new Map();
+  const r2Stored = new Map();
+  let nextReleaseId = 100;
+  let nextAssetId = 1000;
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-gh-stage-r2-test-'));
+
+  let server;
+  server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/repos/test-org/private-repo' && req.method === 'GET') {
+        assert.equal(req.headers.authorization, 'Bearer gh-stage-tok');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ full_name: 'test-org/private-repo', private: true }));
+        return;
+      }
+      if (u.pathname === '/repos/test-org/private-repo/releases' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(releases));
+        return;
+      }
+      if (u.pathname === '/repos/test-org/private-repo/releases' && req.method === 'POST') {
+        const spec = JSON.parse(body.toString('utf8'));
+        assert.equal(spec.draft, true);
+        const rel = { id: nextReleaseId++, tag_name: spec.tag_name, draft: true, prerelease: true, assets: [] };
+        releases.push(rel);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(rel));
+        return;
+      }
+      const uploadMatch = u.pathname.match(/^\/repos\/test-org\/private-repo\/releases\/(\d+)\/assets$/);
+      if (uploadMatch && req.method === 'POST') {
+        const rel = releases.find(r => r.id === Number(uploadMatch[1]));
+        const assetName = u.searchParams.get('name');
+        const asset = { id: nextAssetId++, name: assetName, size: body.length };
+        assetsById.set(asset.id, body);
+        rel.assets.push(asset);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(asset));
+        return;
+      }
+      const assetDlMatch = u.pathname.match(/^\/repos\/test-org\/private-repo\/releases\/assets\/(\d+)$/);
+      if (assetDlMatch && req.method === 'GET') {
+        const assetId = Number(assetDlMatch[1]);
+        // Simulate GitHub 302 redirect to CDN asset path without Authorization header.
+        res.writeHead(302, { Location: `http://127.0.0.1:${server.address().port}/cdn/${assetId}` });
+        res.end();
+        return;
+      }
+      const cdnMatch = u.pathname.match(/^\/cdn\/(\d+)$/);
+      if (cdnMatch && req.method === 'GET') {
+        assert.equal(req.headers.authorization, undefined);
+        const data = assetsById.get(Number(cdnMatch[1]));
+        res.writeHead(data ? 200 : 404);
+        res.end(data || '');
+        return;
+      }
+      const delRelMatch = u.pathname.match(/^\/repos\/test-org\/private-repo\/releases\/(\d+)$/);
+      if (delRelMatch && req.method === 'DELETE') {
+        const idx = releases.findIndex(r => r.id === Number(delRelMatch[1]));
+        if (idx >= 0) releases.splice(idx, 1);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const r2Match = u.pathname.match(/^\/client\/v4\/accounts\/acct-test\/r2\/buckets\/leapterm-release\/objects\/(.+)$/);
+      if (r2Match && req.method === 'PUT') {
+        assert.equal(req.headers.authorization, 'Bearer cf-tok-test');
+        r2Stored.set(decodeURIComponent(r2Match[1]), { body, headers: req.headers });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const ghStorageEnv = {
+      STORAGE_CONFIG: JSON.stringify({
+        backend: 'github-release-assets',
+        kind: 'ci',
+        token: 'gh-stage-tok',
+      }),
+      SOURCE_REPOSITORY: 'test-org/private-repo',
+      GITHUB_API_BASE: `http://127.0.0.1:${port}`,
+      GITHUB_UPLOAD_BASE: `http://127.0.0.1:${port}`,
+    };
+    const stageBackend = pub.resolveStageBackend(ghStorageEnv);
+    assert.equal(stageBackend.backend, 'github-release-assets');
+
+    // Stage both amd64 & arm64 candidates under per-platform draft tags.
+    for (const [platform, deb, rpm, tarName] of [
+      ['linux-x86_64', 'leap-agent_0.1.7_amd64.deb', 'leap-agent-0.1.7-1.x86_64.rpm', 'leap-agent-v0.1.7-linux-x86_64.tar.gz'],
+      ['linux-aarch64', 'leap-agent_0.1.7_arm64.deb', 'leap-agent-0.1.7-1.aarch64.rpm', 'leap-agent-v0.1.7-linux-aarch64.tar.gz'],
+    ]) {
+      const dir = path.join(workRoot, platform);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, deb), Buffer.from(`deb-${platform}`));
+      fs.writeFileSync(path.join(dir, rpm), Buffer.from(`rpm-${platform}`));
+      fs.writeFileSync(path.join(dir, tarName), Buffer.from(`tar-${platform}`));
+      await pub.stageCandidate({ dir, version: '0.1.7', platform, runId: '777', storage: stageBackend });
+    }
+    assert.equal(releases.length, 2);
+
+    // Fetch staged candidates via 302 asset redirect and verify SHA-256 + contents.
+    const fetchedDir = path.join(workRoot, 'fetched');
+    fs.mkdirSync(fetchedDir, { recursive: true });
+    const fetched = await pub.fetchStagedCandidates({
+      archList: ['amd64', 'arm64'],
+      version: '0.1.7',
+      runId: '777',
+      stageBackend,
+      resolvedPackagesDir: fetchedDir,
+    });
+    assert.equal(fetched.draftReleaseIds.length, 2);
+    assert.equal(fs.readFileSync(path.join(fetchedDir, 'leap-agent_0.1.7_amd64.deb'), 'utf8'), 'deb-linux-x86_64');
+    assert.equal(fs.readFileSync(path.join(fetchedDir, 'leap-agent_0.1.7_arm64.deb'), 'utf8'), 'deb-linux-aarch64');
+
+    // Build deterministic APT+RPM file tree for cross-platform delivery test.
+    const repoOut = path.join(workRoot, 'repo');
+    for (const arch of ['amd64', 'arm64']) {
+      for (const comp of ['main', 'stable']) {
+        const binDir = path.join(repoOut, 'apt', 'dists', 'stable', comp, `binary-${arch}`);
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.writeFileSync(path.join(binDir, 'Packages'), `Package: leap-agent\nVersion: 0.1.7\nArchitecture: ${arch}\n`);
+        fs.writeFileSync(path.join(binDir, 'Packages.gz'), Buffer.from([0x1f, 0x8b, 0x08]));
+      }
+    }
+    fs.mkdirSync(path.join(repoOut, 'apt', 'pool', 'main'), { recursive: true });
+    fs.writeFileSync(path.join(repoOut, 'apt', 'pool', 'main', 'leap-agent_0.1.7_amd64.deb'), Buffer.from('deb-amd64'));
+    fs.writeFileSync(path.join(repoOut, 'apt', 'pool', 'main', 'leap-agent_0.1.7_arm64.deb'), Buffer.from('deb-arm64'));
+    fs.writeFileSync(path.join(repoOut, 'gpg.key'), '-----BEGIN PGP PUBLIC KEY BLOCK-----\n');
+    fs.writeFileSync(path.join(repoOut, 'apt', 'dists', 'stable', 'Release'), 'Origin: LeapTerm\n');
+    fs.writeFileSync(path.join(repoOut, 'apt', 'dists', 'stable', 'Release.gpg'), 'sig');
+    fs.writeFileSync(path.join(repoOut, 'apt', 'dists', 'stable', 'InRelease'), 'clearsig');
+    fs.writeFileSync(path.join(repoOut, 'release.json'), JSON.stringify({ version: '0.1.7' }));
+    const plan = pub.buildR2UploadPlan({
+      outputDir: repoOut,
+      packagesDir: fetchedDir,
+      version: '0.1.7',
+      arches: ['amd64', 'arm64'],
+    });
+
+    // Without R2 credentials, deliverSignedPlan preserves signed bundle on agent-repo-signed-777 before failing.
+    const deliveryWork = path.join(workRoot, 'delivery');
+    fs.mkdirSync(deliveryWork, { recursive: true });
+    await assert.rejects(
+      pub.deliverSignedPlan({
+        plan,
+        version: '0.1.7',
+        arches: ['amd64', 'arm64'],
+        runId: '777',
+        publicArmor: '-----BEGIN PGP PUBLIC KEY BLOCK-----\n',
+        stageBackend,
+        publishBackend: pub.resolveR2PublishBackend(ghStorageEnv),
+        workDir: deliveryWork,
+        cleanupReleases: fetched.draftReleaseIds,
+        verifyLive: false,
+      }),
+      /No public R2 upload credentials configured.*agent-repo-signed-777/,
+    );
+    const signedRel = releases.find(r => r.tag_name === 'agent-repo-signed-777');
+    assert.ok(signedRel && signedRel.assets.some(a => a.name === 'signed-agent-repo-v0.1.7-777.tar.gz'));
+
+    // With Cloudflare R2 REST credentials, deliverSignedPlan uploads atomically and cleans up stage drafts.
+    const cfWriter = pub.resolveR2PublishBackend({
+      ...ghStorageEnv,
+      CLOUDFLARE_API_TOKEN: 'cf-tok-test',
+      CLOUDFLARE_ACCOUNT_ID: 'acct-test',
+      CLOUDFLARE_API_BASE: `http://127.0.0.1:${port}`,
+      R2_BUCKET: 'leapterm-release',
+    });
+    assert.equal(cfWriter.backend, 'cloudflare-r2-api');
+    await pub.deliverSignedPlan({
+      plan,
+      version: '0.1.7',
+      arches: ['amd64', 'arm64'],
+      runId: '777',
+      publicArmor: '-----BEGIN PGP PUBLIC KEY BLOCK-----\n',
+      stageBackend,
+      publishBackend: cfWriter,
+      workDir: deliveryWork,
+      cleanupReleases: fetched.draftReleaseIds,
+      verifyLive: false,
+    });
+    assert.ok(r2Stored.has('leap-agent/linux/gpg'));
+    assert.ok(r2Stored.has('leap-agent/apt/dists/stable/InRelease'));
+    assert.ok(r2Stored.has('leap-agent/release.json'));
+    assert.equal(releases.length, 0);
+
+    // Also verify replay via uploadSignedBundle from archived tarball.
+    r2Stored.clear();
+    const replayBundle = path.join(workRoot, 'replay.tar.gz');
+    const { archiveSignedRepoPlan } = await import('./agent-repo-backends.mjs');
+    const replayWork = path.join(workRoot, 'replay-archive');
+    fs.mkdirSync(replayWork, { recursive: true });
+    archiveSignedRepoPlan({ bundlePath: replayBundle, workDir: replayWork, plan });
+    const uploaded = await pub.uploadSignedBundle({
+      bundlePath: replayBundle,
+      version: '0.1.7',
+      arches: 'amd64,arm64',
+      writer: cfWriter,
+      verifyLive: false,
+    });
+    assert.equal(uploaded.uploadedCount, plan.length);
+    assert.ok(r2Stored.has('leap-agent/apt/dists/stable/InRelease'));
+  } finally {
+    server.close();
+    fs.rmSync(workRoot, { recursive: true, force: true });
   }
 });
 

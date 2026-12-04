@@ -100,6 +100,7 @@ jobs:
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          AGENT_STORAGE_CONFIG: ${{ secrets.OMNI_AGENT_STORAGE_CONFIG }}
         run: |
           set -euo pipefail
           umask 077
@@ -164,6 +165,7 @@ jobs:
             -u PRIVATE_RELEASE_TOKEN \
             -u SOURCE_SUBMODULE_TOKEN \
             -u STORAGE_CONFIG \
+            -u AGENT_STORAGE_CONFIG \
             GITHUB_SHA="$RESOLVED_SHA" \
             LEAPTERM_FREERDP_PREFIX="$FREERDP_PREFIX" \
             LEAP_SKIP_DEMO_SANDBOX_SMOKE=1 \
@@ -213,8 +215,15 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_ARCHITECTURES: ${{ inputs.architectures }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          AGENT_STORAGE_CONFIG: ${{ secrets.OMNI_AGENT_STORAGE_CONFIG }}
           PACKAGE_SIGNING_CONFIG: ${{ secrets.PACKAGE_SIGNING_CONFIG }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: leapterm-release
+          PUBLIC_DOWNLOAD_BASE: https://download.leapterm.com
         run: |
           set -euo pipefail
           umask 077
