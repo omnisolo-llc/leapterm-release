@@ -1,0 +1,195 @@
+name: Publish Leap Agent Linux APT/RPM Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Leap Agent version to build and publish (must match core/crates/leap-agent/Cargo.toml, e.g. 0.1.7)
+        required: true
+        type: string
+      source_ref:
+        description: Source commit SHA or branch in private repository (defaults to main)
+        required: false
+        default: main
+        type: string
+      architectures:
+        description: Linux architectures to build and publish
+        required: false
+        default: amd64,arm64
+        type: choice
+        options:
+          - amd64,arm64
+          - amd64
+          - arm64
+
+permissions:
+  contents: read
+
+jobs:
+  build_linux:
+    name: Build Linux leap-agent (${{ matrix.arch }})
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
+    environment: downloads
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            platform: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout publisher scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Install Linux build and packaging dependencies
+        env:
+          INPUT_ARCHITECTURES: ${{ inputs.architectures }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ ",${INPUT_ARCHITECTURES}," != *",${MATRIX_ARCH},"* ]]; then
+            echo "Skipping ${MATRIX_ARCH} (not in ${INPUT_ARCHITECTURES})"
+            exit 0
+          fi
+          rustup toolchain install 1.95.0 --profile minimal --target "$MATRIX_TARGET"
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libssl-dev libudev-dev libfido2-dev libcbor-dev \
+            libasound2-dev libpulse-dev libpcsclite-dev libjansson-dev \
+            libkrb5-dev krb5-pkinit zlib1g-dev clang cmake ninja-build \
+            patchelf curl patch dpkg-dev rpm cpio
+      - name: Build and stage Linux agent candidate packages
+        env:
+          INPUT_ARCHITECTURES: ${{ inputs.architectures }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ ",${INPUT_ARCHITECTURES}," != *",${MATRIX_ARCH},"* ]]; then
+            echo "Skipping ${MATRIX_ARCH} (not in ${INPUT_ARCHITECTURES})"
+            exit 0
+          fi
+          WORK_ROOT="$(mktemp -d "${RUNNER_TEMP}/leap-agent-build-XXXXXX")"
+          chmod 700 "$WORK_ROOT"
+          trap 'rm -rf "$WORK_ROOT"' EXIT
+          SRC_DIR="$WORK_ROOT/source"
+          OUT_DIR="$WORK_ROOT/out"
+          PKG_WORK="$WORK_ROOT/pkg-work"
+          FREERDP_PREFIX="$WORK_ROOT/freerdp"
+          mkdir -p "$PKG_WORK"
+
+          git init -q "$SRC_DIR"
+          git -C "$SRC_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
+          GIT_AUTH="$(printf 'x-access-token:%s' "$PRIVATE_RELEASE_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${GIT_AUTH}"
+          env \
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH}" \
+            git -C "$SRC_DIR" fetch --depth=1 -q origin "$INPUT_SOURCE_REF"
+          unset GIT_AUTH
+          git -C "$SRC_DIR" checkout --detach -q FETCH_HEAD
+          if [ -n "${SOURCE_SUBMODULE_TOKEN:-}" ]; then
+            SUB_AUTH="$(printf 'x-access-token:%s' "$SOURCE_SUBMODULE_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::${SUB_AUTH}"
+            env \
+              GIT_TERMINAL_PROMPT=0 \
+              GIT_CONFIG_NOSYSTEM=1 \
+              GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${SUB_AUTH}" \
+              git -C "$SRC_DIR" -c protocol.file.allow=never submodule update --init --checkout
+            unset SUB_AUTH
+          else
+            git -C "$SRC_DIR" -c protocol.file.allow=never submodule update --init --checkout
+          fi
+          RESOLVED_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          echo "::add-mask::${RESOLVED_SHA}"
+
+          bash "$SRC_DIR/scripts/release/prepare-freerdp.sh" "$FREERDP_PREFIX"
+          env \
+            GITHUB_SHA="$RESOLVED_SHA" \
+            LEAPTERM_FREERDP_PREFIX="$FREERDP_PREFIX" \
+            bash "$SRC_DIR/scripts/release-native.sh" helper artifacts build-agent-candidate \
+              --platform "$MATRIX_PLATFORM" \
+              --version "$INPUT_VERSION" \
+              --output "$OUT_DIR" \
+              --work "$PKG_WORK"
+
+          node ci/publish-agent-repo.mjs stage-candidate \
+            --dir "$OUT_DIR" \
+            --version "$INPUT_VERSION" \
+            --platform "$MATRIX_PLATFORM" \
+            --run-id "$GITHUB_RUN_ID"
+
+  publish_linux_repo:
+    name: Sign and Publish Multi-Arch APT/RPM Repository to R2
+    needs: [build_linux]
+    if: ${{ !cancelled() && needs.build_linux.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    environment: package-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout publisher scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Verify publisher contracts
+        run: node --test ci/test_promote_release.mjs
+      - name: Install repository metadata and signing tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils rpm createrepo-c gnupg
+      - name: Sign multi-arch APT/RPM repositories and publish to Cloudflare R2
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ARCHITECTURES: ${{ inputs.architectures }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          PACKAGE_SIGNING_CONFIG: ${{ secrets.PACKAGE_SIGNING_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          node ci/publish-agent-repo.mjs publish-repo \
+            --version "$INPUT_VERSION" \
+            --arches "$INPUT_ARCHITECTURES" \
+            --run-id "$GITHUB_RUN_ID"
