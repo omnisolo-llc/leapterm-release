@@ -3924,4 +3924,122 @@ test('security hardening: wrangler pinning/scrubbed env (H1), token separation/r
   }
 });
 
+test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT Release metadata, orders R2 uploads atomically, and enforces publish-agent-repo.yml contracts', async () => {
+  const pub = await import('./publish-agent-repo.mjs');
+  assert.deepEqual(pub.parseArchitectures('amd64,arm64'), ['amd64', 'arm64']);
+  assert.deepEqual(pub.parseArchitectures('arm64 amd64 arm64'), ['arm64', 'amd64']);
+  assert.throws(() => pub.parseArchitectures('mips64'), /Unsupported architecture/);
+
+  // 1. Real loopback HTTP server verifying SigV4 PUTs from stageCandidate.
+  const stored = new Map();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      assert.match(req.headers.authorization || '', /^AWS4-HMAC-SHA256 Credential=ak-test\/\d{8}\/auto\/s3\/aws4_request,/);
+      assert.ok(req.headers['x-amz-date']);
+      assert.equal(req.headers['x-amz-content-sha256'], pub.sha256Hex(body));
+      if (req.method === 'PUT') {
+        stored.set(req.url, { body, headers: req.headers });
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' && stored.has(req.url)) {
+        res.writeHead(200);
+        res.end(stored.get(req.url).body);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-pub-repo-test-'));
+  try {
+    const candDir = path.join(tmpDir, 'cand');
+    fs.mkdirSync(candDir, { recursive: true });
+    fs.writeFileSync(path.join(candDir, 'leap-agent_0.1.7_amd64.deb'), Buffer.from('deb-amd64-bytes'));
+    fs.writeFileSync(path.join(candDir, 'leap-agent-0.1.7-1.x86_64.rpm'), Buffer.from('rpm-x86_64-bytes'));
+    fs.writeFileSync(path.join(candDir, 'leap-agent-v0.1.7-linux-x86_64.tar.gz'), Buffer.from('tar-x86_64-bytes'));
+
+    const storage = pub.parseStorageConfig(JSON.stringify({
+      S3_ENDPOINT: `http://127.0.0.1:${port}`,
+      S3_REGION: 'auto',
+      S3_BUCKET: 'public-r2',
+      S3_PRIVATE_BUCKET: 'private-r2',
+      S3_ACCESS_KEY_ID: 'ak-test',
+      S3_SECRET_ACCESS_KEY: 'sk-test-secret',
+      PUBLIC_DOWNLOAD_BASE: 'https://download.leapterm.com',
+    }));
+    const manifest = await pub.stageCandidate({
+      dir: candDir,
+      version: '0.1.7',
+      platform: 'linux-x86_64',
+      runId: '424242',
+      storage,
+    });
+    assert.equal(manifest.version, '0.1.7');
+    assert.equal(manifest.platform, 'linux-x86_64');
+    assert.ok(stored.has('/private-r2/staging/leap-agent/424242/linux-x86_64/manifest.json'));
+    assert.ok(stored.has('/private-r2/staging/leap-agent/424242/linux-x86_64/leap-agent_0.1.7_amd64.deb'));
+
+    // 2. Multi-arch APT Release metadata + atomic 4-phase R2 upload plan ordering.
+    const outDir = path.join(tmpDir, 'repo');
+    for (const arch of ['amd64', 'arm64']) {
+      for (const comp of ['main', 'stable']) {
+        const binDir = path.join(outDir, 'apt', 'dists', 'stable', comp, `binary-${arch}`);
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.writeFileSync(path.join(binDir, 'Packages'), `Package: leap-agent\nVersion: 0.1.7\nArchitecture: ${arch}\n`);
+        fs.writeFileSync(path.join(binDir, 'Packages.gz'), Buffer.from([0x1f, 0x8b, 0x08]));
+      }
+    }
+    fs.mkdirSync(path.join(outDir, 'apt', 'pool', 'main'), { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'apt', 'pool', 'main', 'leap-agent_0.1.7_amd64.deb'), Buffer.from('deb-amd64'));
+    fs.writeFileSync(path.join(outDir, 'apt', 'pool', 'main', 'leap-agent_0.1.7_arm64.deb'), Buffer.from('deb-arm64'));
+    fs.writeFileSync(path.join(outDir, 'gpg.key'), '-----BEGIN PGP PUBLIC KEY BLOCK-----\n');
+    const releaseText = pub.generateAptReleaseMetadata({ aptRoot: path.join(outDir, 'apt'), arches: ['amd64', 'arm64'] });
+    assert.match(releaseText, /^Architectures: amd64 arm64$/m);
+    assert.match(releaseText, /main\/binary-amd64\/Packages/);
+    assert.match(releaseText, /main\/binary-arm64\/Packages/);
+    fs.writeFileSync(path.join(outDir, 'apt', 'dists', 'stable', 'Release'), releaseText);
+    fs.writeFileSync(path.join(outDir, 'apt', 'dists', 'stable', 'Release.gpg'), 'sig');
+    fs.writeFileSync(path.join(outDir, 'apt', 'dists', 'stable', 'InRelease'), 'clearsig');
+    fs.writeFileSync(path.join(outDir, 'release.json'), JSON.stringify({ version: '0.1.7' }));
+
+    const plan = pub.buildR2UploadPlan({
+      outputDir: outDir,
+      packagesDir: candDir,
+      version: '0.1.7',
+      arches: ['amd64', 'arm64'],
+    });
+    const keys = plan.map(p => p.key);
+    const idxDeb = keys.indexOf('leap-agent/apt/pool/main/leap-agent_0.1.7_amd64.deb');
+    const idxPackages = keys.indexOf('leap-agent/apt/dists/stable/main/binary-amd64/Packages');
+    const idxRelease = keys.indexOf('leap-agent/apt/dists/stable/Release');
+    const idxInRelease = keys.indexOf('leap-agent/apt/dists/stable/InRelease');
+    const idxReleaseJson = keys.indexOf('leap-agent/release.json');
+    assert.ok(idxDeb >= 0 && idxPackages > idxDeb && idxRelease > idxPackages && idxInRelease > idxPackages && idxReleaseJson > idxPackages);
+    const inReleaseEntry = plan.find(p => p.key === 'leap-agent/apt/dists/stable/InRelease');
+    const releaseEntry = plan.find(p => p.key === 'leap-agent/apt/dists/stable/Release');
+    assert.equal(inReleaseEntry.contentType, 'application/pgp-signature');
+    assert.equal(releaseEntry.contentType, 'text/plain; charset=utf-8');
+    assert.equal(inReleaseEntry.cacheControl, 'no-cache');
+
+    // 3. Workflow security contracts for publish-agent-repo.yml.
+    const wfPath = path.resolve(import.meta.dirname, '..', '.github', 'workflows', 'publish-agent-repo.yml');
+    const wfSrc = fs.readFileSync(wfPath, 'utf8');
+    assert.ok(!wfSrc.includes('actions/cache'), 'publish-agent-repo.yml must not use actions/cache');
+    assert.ok(!wfSrc.includes('actions/upload-artifact'), 'publish-agent-repo.yml must not use actions/upload-artifact');
+    assert.ok(!wfSrc.includes('actions/download-artifact'), 'publish-agent-repo.yml must not use actions/download-artifact');
+    assert.ok(wfSrc.includes('environment: downloads'));
+    assert.ok(wfSrc.includes('environment: package-signing'));
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
