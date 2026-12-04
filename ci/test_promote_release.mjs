@@ -4036,6 +4036,13 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
     assert.ok(!wfSrc.includes('actions/download-artifact'), 'publish-agent-repo.yml must not use actions/download-artifact');
     assert.ok(wfSrc.includes('environment: downloads'));
     assert.ok(wfSrc.includes('environment: package-signing'));
+    for (const pkg of ['libcups2-dev', 'libclang-dev', 'libsecret-1-dev', 'liblzma-dev', 'binutils', 'debhelper']) {
+      assert.ok(wfSrc.includes(pkg), `publish-agent-repo.yml must install ${pkg} for FreeRDP and Linux agent builds`);
+    }
+    assert.ok(
+      wfSrc.includes('env GITHUB_SHA="$RESOLVED_SHA"'),
+      'publish-agent-repo.yml must pass resolved source SHA to prepare-freerdp.sh',
+    );
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
