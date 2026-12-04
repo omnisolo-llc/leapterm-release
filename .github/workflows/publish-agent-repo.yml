@@ -76,12 +76,16 @@ jobs:
           rustup default 1.95.0
           sudo apt-get update
           sudo apt-get install -y \
-            bubblewrap tmux musl-tools pkg-config libssl-dev binutils \
+            bubblewrap apparmor tmux xvfb musl-tools pkg-config libssl-dev binutils \
             libclang-dev libsecret-1-dev liblzma-dev libudev-dev \
             libfido2-dev libcbor-dev libasound2-dev libpulse-dev \
             libcups2-dev libpcsclite-dev libjansson-dev libkrb5-dev \
             krb5-pkinit zlib1g-dev clang cmake ninja-build patchelf \
             curl patch dpkg-dev debhelper rpm cpio
+          if [ -x /usr/bin/bwrap ] && command -v apparmor_parser >/dev/null 2>&1; then
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap 2>/dev/null || true
+          fi
       - name: Build and stage Linux agent candidate packages
         env:
           INPUT_ARCHITECTURES: ${{ inputs.architectures }}
@@ -147,6 +151,10 @@ jobs:
           fi
           RESOLVED_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
           echo "::add-mask::${RESOLVED_SHA}"
+
+          npm ci --prefix "$SRC_DIR/api/gen/typescript" --ignore-scripts
+          npm ci --prefix "$SRC_DIR/cloud/deploy/cloudflare-worker" --ignore-scripts
+          npm ci --prefix "$SRC_DIR/cloud/deploy/mcp-worker" --ignore-scripts
 
           env GITHUB_SHA="$RESOLVED_SHA" \
             bash "$SRC_DIR/scripts/release/prepare-freerdp.sh" "$FREERDP_PREFIX"

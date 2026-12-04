@@ -4036,9 +4036,15 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
     assert.ok(!wfSrc.includes('actions/download-artifact'), 'publish-agent-repo.yml must not use actions/download-artifact');
     assert.ok(wfSrc.includes('environment: downloads'));
     assert.ok(wfSrc.includes('environment: package-signing'));
-    for (const pkg of ['libcups2-dev', 'libclang-dev', 'libsecret-1-dev', 'liblzma-dev', 'binutils', 'debhelper', 'musl-tools', 'bubblewrap', 'tmux']) {
+    for (const pkg of ['libcups2-dev', 'libclang-dev', 'libsecret-1-dev', 'liblzma-dev', 'binutils', 'debhelper', 'musl-tools', 'bubblewrap', 'tmux', 'xvfb']) {
       assert.ok(wfSrc.includes(pkg), `publish-agent-repo.yml must install ${pkg} for FreeRDP and Linux agent builds`);
     }
+    assert.ok(wfSrc.includes('/etc/apparmor.d/bwrap'), 'publish-agent-repo.yml must install scoped AppArmor bwrap profile');
+    assert.ok(!wfSrc.includes('chmod u+s /usr/bin/bwrap'), 'publish-agent-repo.yml must not setuid bwrap');
+    assert.ok(!wfSrc.includes('kernel.apparmor_restrict_unprivileged_userns=0'), 'publish-agent-repo.yml must not globally disable AppArmor userns');
+    assert.ok(wfSrc.includes('npm ci --prefix "$SRC_DIR/api/gen/typescript" --ignore-scripts'), 'publish-agent-repo.yml must install api/gen/typescript deps');
+    assert.ok(wfSrc.includes('npm ci --prefix "$SRC_DIR/cloud/deploy/cloudflare-worker" --ignore-scripts'), 'publish-agent-repo.yml must install cloudflare-worker deps for preview runtime contract tests');
+    assert.ok(wfSrc.includes('npm ci --prefix "$SRC_DIR/cloud/deploy/mcp-worker" --ignore-scripts'), 'publish-agent-repo.yml must install cloud/deploy/mcp-worker deps for snapshot ack contract tests');
     assert.ok(wfSrc.includes('x86_64-unknown-linux-musl'), 'publish-agent-repo.yml must add x86_64 MUSL target');
     assert.ok(wfSrc.includes('aarch64-unknown-linux-musl'), 'publish-agent-repo.yml must add aarch64 MUSL target');
     assert.ok(wfSrc.includes('LEAP_SKIP_DEMO_SANDBOX_SMOKE=1'), 'publish-agent-repo.yml must skip Docker demo sandbox smoke');
