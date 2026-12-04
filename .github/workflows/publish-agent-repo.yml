@@ -91,6 +91,7 @@ jobs:
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_TARGET: ${{ matrix.target }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
