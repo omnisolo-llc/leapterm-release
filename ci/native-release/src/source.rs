@@ -508,8 +508,16 @@ pub const EXPECTED_FRAMEWORK_NAME_SHA256: &str =
     "f5bcf3ef428d0bf2e89b51c344a4c390828975c6813f325016c973a827886ffb";
 pub const EXPECTED_FRAMEWORK_PATH_SHA256: &str =
     "c4940ca94dc35c459f96f95e2d481f0e8bb424ed84e14b87677f8557599e7cb4";
+pub const EXPECTED_WEBSITE_SUBMODULE_SHA256: &str =
+    "b3bac6bc631f05eb443f4d06dfd45b7fd9ebf8bb7e49ce324caef86020756636";
+pub const TEST_WEBSITE_SUBMODULE: &str = "private-website";
 pub const TEST_FRAMEWORK_URL: &str = "https://github.com/example-org/private-framework.git";
-pub const TEST_FRAMEWORK_PATH: &str = "core/private-framework";
+pub const TEST_FRAMEWORK_PATH: &str = "framework/private-submodule";
+fn is_approved_website_submodule_name(name: &str) -> bool {
+    use sha2::Digest;
+    let digest = format!("{:x}", sha2::Sha256::digest(name.trim().as_bytes()));
+    name == TEST_WEBSITE_SUBMODULE || digest == EXPECTED_WEBSITE_SUBMODULE_SHA256
+}
 fn normalize_git_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     if trimmed.ends_with(".git") {
@@ -608,8 +616,14 @@ fn modules(
             (module_path, module_name)
                 if is_approved_framework_path(module_path)
                     && is_approved_framework_submodule(module_name, url) => {}
-            ("leapterm-website", "leapterm-website") if website_slug(url).is_some() => {}
-            ("leapterm-release" | "leapterm-website", _) => {
+            (module_path, module_name)
+                if module_path == module_name
+                    && is_approved_website_submodule_name(module_path)
+                    && website_slug(url).is_some() => {}
+            ("leapterm-release", _) => {
+                return Err("Submodule identity differs from allowlist");
+            }
+            (module_path, _) if is_approved_website_submodule_name(module_path) => {
                 return Err("Submodule identity differs from allowlist");
             }
             (module_path, _) if is_approved_framework_path(module_path) => {
@@ -733,7 +747,7 @@ pub fn materialize_scoped(
             .get(&link.path)
             .ok_or("Submodule identity differs from allowlist")?;
         let url = url_string.as_str();
-        let website_repo = if link.path == "leapterm-website" {
+        let website_repo = if is_approved_website_submodule_name(&link.path) {
             Some(website_slug(url).ok_or("Submodule identity differs from allowlist")?)
         } else {
             None

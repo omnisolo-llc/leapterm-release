@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -10,6 +11,12 @@ import vm from 'node:vm';
 import {
   GHCR_CONTAINER_REGISTRY,
   LEGACY_KEYRING_ASSET,
+  PRIVATE_CI_DISPATCH_PATH_SHA256,
+  PRIVATE_INSTALL_SCRIPT_PATH_SHA256S,
+  fetchSourceInstallScript,
+  matchPathsBySha256,
+  resolveCheckoutDispatcher,
+  resolveInstallScriptCandidatePaths,
   PINNED_WRANGLER_VERSION,
   PRIMARY_CONTAINER_REGISTRY,
   PRIMARY_KEYRING_ASSET,
@@ -146,7 +153,7 @@ const mockRolloutConfig = {
   PROMOTE_CLOUD_ORIGIN: 'https://cloud.example.test',
   PROMOTE_STAGING_CLOUD_ORIGIN: 'https://cloud.staging.example.test',
   PROMOTE_ROLLOUT_SCRIPT: 'scripts/rollout.sh',
-  PROMOTE_PRUNE_SCRIPT: 'scripts/prune-packages.mjs',
+  PROMOTE_PRUNE_SCRIPT: 'scripts/prune-fixture.mjs',
   PROMOTE_K3S_NAMESPACE: 'example-ns',
   PROMOTE_K3S_DEPLOYMENT: 'example-app',
   PROMOTE_K3S_STAGING_DEPLOYMENT: 'example-app-staging',
@@ -1061,7 +1068,7 @@ test('buildEnvironmentRolloutPlan targets Docker Hub example-registry/private pr
   ]);
   assert.deepEqual(stagingPlan.prune_command, [
     'node',
-    'scripts/prune-packages.mjs',
+    'scripts/prune-fixture.mjs',
   ]);
 
   const prodPlan = buildEnvironmentRolloutPlan({
@@ -1100,7 +1107,7 @@ test('buildEnvironmentRolloutPlan targets Docker Hub example-registry/private pr
   );
 });
 
-test('executeEnvironmentRollout invokes rollout.sh and prune-packages.mjs with Docker Hub and GHCR credentials', () => {
+test('executeEnvironmentRollout invokes rollout.sh and configured prune script with Docker Hub and GHCR credentials', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-rollout-test-'));
   try {
     fs.mkdirSync(path.join(tempRoot, 'scripts'), { recursive: true });
@@ -1110,7 +1117,7 @@ test('executeEnvironmentRollout invokes rollout.sh and prune-packages.mjs with D
       { mode: 0o755 },
     );
     fs.writeFileSync(
-      path.join(tempRoot, 'scripts', 'prune-packages.mjs'),
+      path.join(tempRoot, 'scripts', 'prune-fixture.mjs'),
       '#!/usr/bin/env node\n',
       { mode: 0o755 },
     );
@@ -1150,7 +1157,7 @@ test('executeEnvironmentRollout invokes rollout.sh and prune-packages.mjs with D
     assert.equal(calls[0].env.DOCKER_HUB_PAT_READ_ONLY, 'dckr_pat_ro_test');
     assert.equal(calls[0].env.GITHUB_TOKEN, 'ghs_test_token');
     assert.equal(calls[1].cmd, 'node');
-    assert.deepEqual(calls[1].args, ['scripts/prune-packages.mjs']);
+    assert.deepEqual(calls[1].args, ['scripts/prune-fixture.mjs']);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -1191,8 +1198,8 @@ function makeRolloutSourceFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-rollout-guard-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'scripts'));
-  fs.writeFileSync(path.join(root, 'scripts/rollout.sh'), '# mock rollout\n');
-  fs.writeFileSync(path.join(root, 'scripts/prune-packages.mjs'), '// mock prune\n');
+  fs.writeFileSync(path.join(root, 'scripts/rollout.sh'), '# fixture rollout\n');
+  fs.writeFileSync(path.join(root, 'scripts/prune-fixture.mjs'), '// fixture prune\n');
   return root;
 }
 
@@ -1317,8 +1324,8 @@ function acquiredRolloutCheckoutMock({ head = 'a'.repeat(40) } = {}) {
     if (args[0] === 'init') checkoutRoot = args[1];
     if (args.includes('checkout')) {
       fs.mkdirSync(path.join(checkoutRoot, 'scripts'));
-      fs.writeFileSync(path.join(checkoutRoot, 'scripts/rollout.sh'), '# mock rollout\n');
-      fs.writeFileSync(path.join(checkoutRoot, 'scripts/prune-packages.mjs'), '// mock prune\n');
+      fs.writeFileSync(path.join(checkoutRoot, 'scripts/rollout.sh'), '# fixture rollout\n');
+      fs.writeFileSync(path.join(checkoutRoot, 'scripts/prune-fixture.mjs'), '// fixture prune\n');
     }
     if (args.includes('--show-toplevel')) return `${checkoutRoot}\n`;
     if (args.includes('status')) return '';
@@ -3259,7 +3266,7 @@ test('stageCompiledWebCdnAssets stages Wasm-only bundle into Cloudflare Pages di
     fs.writeFileSync(path.join(bundleDir, 'assets', 'fonts', 'MaterialIcons.otf'), Buffer.from('font'));
     fs.writeFileSync(path.join(bundleDir, 'assets', 'fonts', 'provenance.json'), '{"source":"internal"}');
     fs.writeFileSync(path.join(bundleDir, 'assets', 'fonts', 'bundled-font-inventory.json'), '{"design":"design/themes/themes.json"}');
-    fs.writeFileSync(path.join(bundleDir, 'browser-ssh-signer', 'manifest.json'), '{"sources":{"tools/release-artifacts/src/runner.rs":"abc"}}');
+    fs.writeFileSync(path.join(bundleDir, 'browser-ssh-signer', 'manifest.json'), '{"sources":{"internal-pkg/runner.rs":"abc"}}');
     fs.writeFileSync(path.join(bundleDir, 'config.json'), '{"edge_url":"https://cloud.leapterm.com"}');
     fs.writeFileSync(path.join(bundleDir, 'index.html'), '<!doctype html>');
 
@@ -3509,11 +3516,14 @@ test('pruneGithubReleases retains newest stable releases and currentTag while pr
     path.resolve(import.meta.dirname, '..', '.github/workflows/promote-release.yml'),
     'utf8',
   );
-  assert.match(promoteYml, /--project-name leapterm-cloud-web/);
-  assert.match(promoteYml, /--web-config/);
-  assert.match(promoteYml, /for PAGES_PROJ in leapterm-website leapterm-docs/);
+  assert.match(promoteYml, /PUBLIC_CI_DISPATCH:/);
+  assert.match(promoteYml, /bash "\$DISPATCH_BIN" deploy-web-cdn/);
+  assert.match(promoteYml, /bash "\$DISPATCH_BIN" deploy-pages/);
+  assert.match(promoteYml, /bash "\$DISPATCH_BIN" prune-packages/);
   assert.doesNotMatch(promoteYml, /--project-name leapterm-cdn/);
   assert.doesNotMatch(promoteYml, /cdn\.leapterm\.com/);
+  assert.doesNotMatch(promoteYml, new RegExp(['scripts', 'release', ''].join('/')));
+  assert.doesNotMatch(promoteYml, new RegExp(['cloud', 'deploy', ''].join('/')));
   assert.match(promoteYml, /--prune-github-releases/);
 });
 
@@ -3521,6 +3531,7 @@ test('sanitizePublicLogText, syncAppleInternalTesters masking, and install.sh le
   const org = PUBLIC_REPOSITORY.split('/')[0];
   const privImg = ['docker.io', 'leapterm', 'private'].join('/');
   const privRepo = `${org}/private-repo`;
+  const privInstallPath = ['cloud', 'deploy', 'packaging', 'install.sh'].join('/');
   const pagesHost = ['preview-123', 'pages', 'dev'].join('.');
   const stagingHost = ['api', 'staging', 'leapterm', 'com'].join('.');
   const prevPrivToken = process.env.PRIVATE_RELEASE_TOKEN;
@@ -3529,11 +3540,11 @@ test('sanitizePublicLogText, syncAppleInternalTesters masking, and install.sh le
     const basicHeader = Buffer.from(
       `x-access-token:${process.env.PRIVATE_RELEASE_TOKEN}`,
     ).toString('base64');
-    const rawLog = `Deploying ${privImg}:cloud-latest from ${privRepo} via cloud/deploy/packaging/install.sh to ${pagesHost} and ${stagingHost} (tag ci-stage/application-12345-1) auth=${basicHeader} --apiKey ASCKEY999 --apiIssuer ASCISSUER888 --sign "3rd Party Mac Developer Installer: Secret"`;
+    const rawLog = `Deploying ${privImg}:cloud-latest from ${privRepo} via ${privInstallPath} to ${pagesHost} and ${stagingHost} (tag ci-stage/application-12345-1) auth=${basicHeader} --apiKey ASCKEY999 --apiIssuer ASCISSUER888 --sign "3rd Party Mac Developer Installer: Secret"`;
     const sanitized = sanitizePublicLogText(rawLog);
     assert.ok(!sanitized.includes(privImg));
     assert.ok(!sanitized.includes(privRepo));
-    assert.ok(!sanitized.includes('cloud/deploy/packaging/install.sh'));
+    assert.ok(!sanitized.includes(privInstallPath));
     assert.ok(!sanitized.includes(pagesHost));
     assert.ok(!sanitized.includes(stagingHost));
     assert.ok(!sanitized.includes('ci-stage/application-12345-1'));
@@ -4042,19 +4053,22 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
     assert.ok(wfSrc.includes('/etc/apparmor.d/bwrap'), 'publish-agent-repo.yml must install scoped AppArmor bwrap profile');
     assert.ok(!wfSrc.includes('chmod u+s /usr/bin/bwrap'), 'publish-agent-repo.yml must not setuid bwrap');
     assert.ok(!wfSrc.includes('kernel.apparmor_restrict_unprivileged_userns=0'), 'publish-agent-repo.yml must not globally disable AppArmor userns');
-    assert.ok(wfSrc.includes('npm ci --prefix "$SRC_DIR/api/gen/typescript" --ignore-scripts'), 'publish-agent-repo.yml must install api/gen/typescript deps');
-    assert.ok(wfSrc.includes('npm ci --prefix "$SRC_DIR/cloud/deploy/cloudflare-worker" --ignore-scripts'), 'publish-agent-repo.yml must install cloudflare-worker deps for preview runtime contract tests');
-    assert.ok(wfSrc.includes('npm ci --prefix "$SRC_DIR/cloud/deploy/mcp-worker" --ignore-scripts'), 'publish-agent-repo.yml must install cloud/deploy/mcp-worker deps for snapshot ack contract tests');
+    assert.ok(wfSrc.includes('PUBLIC_CI_DISPATCH:'), 'publish-agent-repo.yml must wire PUBLIC_CI_DISPATCH');
+    assert.ok(wfSrc.includes('bash "$DISPATCH_BIN" prepare-agent-build --freerdp-prefix "$FREERDP_PREFIX"'), 'publish-agent-repo.yml must invoke opaque private dispatcher for agent build preparation');
+    assert.ok(!wfSrc.includes(['core', 'crates'].join('/')), 'publish-agent-repo.yml must not expose private crate paths');
+    assert.ok(!wfSrc.includes(['cloud', 'deploy'].join('/')), 'publish-agent-repo.yml must not expose private cloud paths');
+    assert.ok(!wfSrc.includes(['api', 'gen'].join('/')), 'publish-agent-repo.yml must not expose private api/gen paths');
+    assert.ok(!wfSrc.includes(['scripts', 'release', ''].join('/')), 'publish-agent-repo.yml must not expose private scripts/release paths');
     assert.ok(wfSrc.includes('x86_64-unknown-linux-musl'), 'publish-agent-repo.yml must add x86_64 MUSL target');
     assert.ok(wfSrc.includes('aarch64-unknown-linux-musl'), 'publish-agent-repo.yml must add aarch64 MUSL target');
     assert.ok(wfSrc.includes('LEAP_SKIP_DEMO_SANDBOX_SMOKE=1'), 'publish-agent-repo.yml must skip Docker demo sandbox smoke');
     assert.ok(
       wfSrc.includes('env GITHUB_SHA="$RESOLVED_SHA"'),
-      'publish-agent-repo.yml must pass resolved source SHA to prepare-freerdp.sh',
+      'publish-agent-repo.yml must pass resolved source SHA to private dispatcher',
     );
     assert.ok(
       wfSrc.includes('export TMPDIR="$TMP_DIR"'),
-      'publish-agent-repo.yml must export canonical TMPDIR for prepare-freerdp.sh',
+      'publish-agent-repo.yml must export canonical TMPDIR for private dispatcher',
     );
     assert.ok(
       wfSrc.includes('LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}'),
@@ -4302,3 +4316,386 @@ test('publish-agent-repo.mjs handles github-release-assets STORAGE_CONFIG withou
 });
 
 
+const PRIVATE_INSTALL_CANDIDATES = [
+  ['cloud', 'deploy', 'packaging', 'install.sh'].join('/'),
+  ['website', 'public', 'leap-agent', 'install.sh'].join('/'),
+];
+const PRIVATE_DISPATCH_REL = ['scripts', 'release', 'public-ci-dispatch.sh'].join('/');
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function sourceTreeFetch({ treePaths, contents = {}, requests = [] }) {
+  return async (url) => {
+    const target = String(url);
+    requests.push(target);
+    if (target.includes('/git/trees/')) {
+      return jsonResponse({
+        truncated: false,
+        tree: treePaths.map((p) => ({ path: p, type: 'blob' })),
+      });
+    }
+    const match = /\/contents\/(.+)\?ref=/.exec(target);
+    if (match && Object.hasOwn(contents, match[1])) {
+      return jsonResponse({ content: Buffer.from(contents[match[1]]).toString('base64') });
+    }
+    return new Response(null, { status: 404 });
+  };
+}
+
+test('install.sh path hashes bind to the real private install.sh candidates in priority order', () => {
+  assert.deepEqual(
+    PRIVATE_INSTALL_CANDIDATES.map((p) => crypto.createHash('sha256').update(p).digest('hex')),
+    [...PRIVATE_INSTALL_SCRIPT_PATH_SHA256S],
+  );
+  assert.equal(
+    crypto.createHash('sha256').update(PRIVATE_DISPATCH_REL).digest('hex'),
+    PRIVATE_CI_DISPATCH_PATH_SHA256,
+  );
+  assert.deepEqual(
+    matchPathsBySha256(
+      ['README.md', PRIVATE_INSTALL_CANDIDATES[1], '../escape', PRIVATE_INSTALL_CANDIDATES[0]],
+      PRIVATE_INSTALL_SCRIPT_PATH_SHA256S,
+    ),
+    PRIVATE_INSTALL_CANDIDATES,
+  );
+});
+
+test('install.sh fallback resolves the real private install.sh via tree SHA-256 lookup instead of non-existent generic paths', async () => {
+  const requests = [];
+  const bytes = await fetchSourceInstallScript({
+    sourceRepo: 'example-org/private-source',
+    ref: 'a'.repeat(40),
+    token: 'ghs_test_token',
+    configuredPaths: '',
+    fetchImpl: sourceTreeFetch({
+      treePaths: ['install.sh.md', ...PRIVATE_INSTALL_CANDIDATES],
+      contents: { [PRIVATE_INSTALL_CANDIDATES[0]]: '#!/usr/bin/env bash\necho install\n' },
+      requests,
+    }),
+  });
+  assert.equal(bytes.toString('utf8'), '#!/usr/bin/env bash\necho install\n');
+  assert.ok(requests[0].includes('/git/trees/'), 'tree lookup must happen before content fetch');
+  assert.ok(
+    requests.some((u) => u.includes(`/contents/${PRIVATE_INSTALL_CANDIDATES[0]}?`)),
+    'resolved private candidate path must be fetched',
+  );
+  assert.ok(
+    !requests.some((u) => /\/contents\/(?:install\.sh|deploy\/packaging\/install\.sh)\?/.test(u)),
+    'non-existent generic candidate paths must never be probed',
+  );
+
+  // Second candidate is used when the first is absent from the content API.
+  const second = await fetchSourceInstallScript({
+    sourceRepo: 'example-org/private-source',
+    ref: 'b'.repeat(40),
+    token: 'ghs_test_token',
+    configuredPaths: '',
+    fetchImpl: sourceTreeFetch({
+      treePaths: PRIVATE_INSTALL_CANDIDATES,
+      contents: { [PRIVATE_INSTALL_CANDIDATES[1]]: '#!/bin/sh\n' },
+    }),
+  });
+  assert.equal(second.toString('utf8'), '#!/bin/sh\n');
+
+  // Explicit override skips tree discovery entirely.
+  const overrideRequests = [];
+  const overridden = await resolveInstallScriptCandidatePaths({
+    sourceRepo: 'example-org/private-source',
+    ref: 'c'.repeat(40),
+    token: 'ghs_test_token',
+    configuredPaths: 'packaging/install.sh, ../bad, /abs',
+    fetchImpl: sourceTreeFetch({ treePaths: [], requests: overrideRequests }),
+  });
+  assert.deepEqual(overridden, ['packaging/install.sh']);
+  assert.equal(overrideRequests.length, 0);
+});
+
+test('install.sh fallback fails loudly when nothing resolves instead of shipping a release without install.sh', async () => {
+  await assert.rejects(
+    fetchSourceInstallScript({
+      sourceRepo: 'example-org/private-source',
+      ref: 'd'.repeat(40),
+      token: 'ghs_test_token',
+      configuredPaths: '',
+      fetchImpl: sourceTreeFetch({ treePaths: ['README.md', 'install.sh'] }),
+    }),
+    /no install\.sh candidate path resolved/,
+  );
+  await assert.rejects(
+    fetchSourceInstallScript({
+      sourceRepo: 'example-org/private-source',
+      ref: 'e'.repeat(40),
+      token: 'ghs_test_token',
+      configuredPaths: '',
+      fetchImpl: sourceTreeFetch({ treePaths: PRIVATE_INSTALL_CANDIDATES, contents: {} }),
+    }),
+    /install\.sh could not be fetched from 2 resolved candidate/,
+  );
+  const promoteSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'promote-release.mjs'), 'utf8');
+  assert.ok(
+    !promoteSrc.includes('Could not fetch install.sh from source repo'),
+    'promoteRelease must not downgrade an unresolved install.sh to a warning',
+  );
+  assert.match(promoteSrc, /install\.sh could not be resolved from the source repository/);
+  assert.match(promoteSrc, /install\.sh is not attached to the staging release and no source repository is configured/);
+});
+
+function makePruneRolloutRoot(t, { withDispatcher = false, withPruneScript = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-rollout-prune-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'scripts/rollout.sh'), '# fixture rollout\n');
+  const tracked = ['scripts/rollout.sh'];
+  if (withDispatcher) {
+    fs.mkdirSync(path.join(root, path.dirname(PRIVATE_DISPATCH_REL)), { recursive: true });
+    fs.writeFileSync(path.join(root, PRIVATE_DISPATCH_REL), '#!/usr/bin/env bash\n');
+    tracked.push(PRIVATE_DISPATCH_REL);
+  }
+  if (withPruneScript) {
+    fs.writeFileSync(path.join(root, 'scripts/prune-fixture.mjs'), '// prune\n');
+    tracked.push('scripts/prune-fixture.mjs');
+  }
+  return { root: fs.realpathSync(root), tracked };
+}
+
+function pruneRolloutExec(root, tracked) {
+  const actions = [];
+  const execFileImpl = (cmd, args) => {
+    if (cmd === 'git') {
+      if (args.includes('--show-toplevel')) return `${root}\n`;
+      if (args.includes('status')) return '';
+      if (args.includes('ls-files')) return `${tracked.join('\0')}\0`;
+      return `${'a'.repeat(40)}\n`;
+    }
+    actions.push({ cmd, args });
+    return '';
+  };
+  return { actions, execFileImpl };
+}
+
+test('environment rollout without PROMOTE_PRUNE_SCRIPT routes pruning through the private CI dispatcher', (t) => {
+  delete process.env.PROMOTE_PRUNE_SCRIPT;
+  const { root, tracked } = makePruneRolloutRoot(t, { withDispatcher: true });
+  const { actions, execFileImpl } = pruneRolloutExec(root, tracked);
+  const plan = buildEnvironmentRolloutPlan({
+    environment: 'staging',
+    version: '0.1.1',
+    buildNumber: '18',
+    sourceSha: 'a'.repeat(40),
+  });
+  assert.equal(plan.container.prune_script, '');
+  assert.deepEqual(plan.prune_command, ['bash', '<private-ci-dispatch>', 'prune-packages']);
+  const result = executeEnvironmentRollout({
+    environment: 'staging',
+    version: '0.1.1',
+    buildNumber: '18',
+    sourceSha: 'a'.repeat(40),
+    sourceRoot: root,
+    githubToken: 'ghs_test_token',
+    execFileImpl,
+  });
+  assert.equal(result.status, 'rolled-out');
+  assert.deepEqual(actions, [
+    { cmd: 'bash', args: ['scripts/rollout.sh', '--env', 'staging'] },
+    { cmd: 'bash', args: [PRIVATE_DISPATCH_REL, 'prune-packages'] },
+  ]);
+});
+
+test('environment rollout fails closed before any rollout when no prune task is available', (t) => {
+  delete process.env.PROMOTE_PRUNE_SCRIPT;
+  const { root, tracked } = makePruneRolloutRoot(t);
+  const { actions, execFileImpl } = pruneRolloutExec(root, tracked);
+  assert.throws(
+    () => executeEnvironmentRollout({
+      environment: 'production',
+      version: '0.1.1',
+      buildNumber: '18',
+      sourceSha: 'a'.repeat(40),
+      sourceRoot: root,
+      githubToken: 'ghs_test_token',
+      execFileImpl,
+    }),
+    /No package prune task available/,
+  );
+  assert.deepEqual(actions, [], 'no rollout or prune subprocess may run when pruning is unavailable');
+
+  process.env.PROMOTE_PRUNE_SCRIPT = 'scripts/prune-fixture.mjs';
+  const missing = pruneRolloutExec(root, tracked);
+  assert.throws(
+    () => executeEnvironmentRollout({
+      environment: 'production',
+      version: '0.1.1',
+      buildNumber: '18',
+      sourceSha: 'a'.repeat(40),
+      sourceRoot: root,
+      githubToken: 'ghs_test_token',
+      execFileImpl: missing.execFileImpl,
+    }),
+    /missing the configured prune script/,
+  );
+  assert.deepEqual(missing.actions, []);
+});
+
+test('resolveCheckoutDispatcher ignores symlinked or unsafe dispatcher entries', (t) => {
+  const { root } = makePruneRolloutRoot(t);
+  fs.mkdirSync(path.join(root, path.dirname(PRIVATE_DISPATCH_REL)), { recursive: true });
+  fs.symlinkSync('/etc/passwd', path.join(root, PRIVATE_DISPATCH_REL));
+  assert.equal(resolveCheckoutDispatcher(root, () => `${PRIVATE_DISPATCH_REL}\0`), '');
+  assert.equal(resolveCheckoutDispatcher(root, () => '../x\0'), '');
+});
+
+function extractDispatcherFinder(yml, srcExpr) {
+  const startMarker = `DISPATCH_BIN="$(node -e '`;
+  const start = yml.indexOf(startMarker);
+  assert.ok(start >= 0, 'dispatcher finder must exist');
+  const end = yml.indexOf(`' "${srcExpr}")"`, start);
+  assert.ok(end > start, 'dispatcher finder terminator must exist');
+  return yml.slice(start + startMarker.length, end);
+}
+
+function makeGitSource(t, files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-dispatch-src-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', root]);
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.join(root, path.dirname(rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), body);
+  }
+  if (Object.keys(files).length > 0) {
+    execFileSync('git', ['-C', root, 'add', '--', ...Object.keys(files)]);
+  }
+  return root;
+}
+
+function runFinder(script, src, override) {
+  const env = { PATH: process.env.PATH };
+  if (override !== undefined) env.PUBLIC_CI_DISPATCH = override;
+  return spawnSync(process.execPath, ['-e', script, src], { env, encoding: 'utf8' });
+}
+
+test('workflow dispatcher finders fail closed on an invalid PUBLIC_CI_DISPATCH override in both workflows', (t) => {
+  const workflowsDir = path.resolve(import.meta.dirname, '..', '.github', 'workflows');
+  const promoteYml = fs.readFileSync(path.join(workflowsDir, 'promote-release.yml'), 'utf8');
+  const publishYml = fs.readFileSync(path.join(workflowsDir, 'publish-agent-repo.yml'), 'utf8');
+  const withDispatcher = makeGitSource(t, { [PRIVATE_DISPATCH_REL]: '#!/usr/bin/env bash\n' });
+  const withoutDispatcher = makeGitSource(t, { 'README.md': '# source\n' });
+
+  for (const [name, script, missingExit] of [
+    ['promote-release.yml', extractDispatcherFinder(promoteYml, '$DOCS_TMP_DIR/source'), 0],
+    ['publish-agent-repo.yml', extractDispatcherFinder(publishYml, '$SRC_DIR'), 1],
+  ]) {
+    const found = runFinder(script, withDispatcher);
+    assert.equal(found.status, 0, `${name}: hashed dispatcher must resolve`);
+    assert.equal(found.stdout, path.join(withDispatcher, PRIVATE_DISPATCH_REL));
+
+    for (const badOverride of ['../escape.sh', '/abs/dispatch.sh', 'does/not/exist.sh']) {
+      const bad = runFinder(script, withDispatcher, badOverride);
+      assert.equal(bad.status, 1, `${name}: invalid override ${badOverride} must exit 1`);
+      assert.equal(bad.stdout, '');
+    }
+
+    const missing = runFinder(script, withoutDispatcher);
+    assert.equal(missing.status, missingExit, `${name}: missing dispatcher exit status`);
+    assert.equal(missing.stdout, '');
+  }
+  assert.match(promoteYml, /' "\$DOCS_TMP_DIR\/source"\)" \|\| \{ echo "Error: private CI dispatcher resolution failed" >&2; exit 1; \}/);
+  assert.match(publishYml, /' "\$SRC_DIR"\)" \|\| \{ echo "Error: private CI dispatcher resolution failed" >&2; exit 1; \}/);
+});
+
+function extractDeployConfigGuard(yml) {
+  const normalized = String(yml).replace(/\r\n/g, '\n');
+  const startMarker = '            if [ -z "$DISPATCH_BIN" ]; then\n';
+  const start = normalized.indexOf(startMarker);
+  assert.ok(start >= 0, 'promote-release.yml must guard missing dispatcher configuration');
+  const end = normalized.indexOf('\n            fi\n', start);
+  assert.ok(end > start);
+  return normalized.slice(start, end + '\n            fi\n'.length);
+}
+
+function resolveBashExecutable() {
+  if (process.platform !== 'win32') return 'bash';
+  for (const candidate of [
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+  ]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return 'bash';
+}
+
+function runDeployGuard(guard, docsTmpDir, env) {
+  const script = `set -euo pipefail\nDISPATCH_BIN="$1"\nDOCS_TMP_DIR="$2"\n${guard}\necho GUARD_PASSED\n`;
+  return spawnSync(resolveBashExecutable(), ['-c', script, 'guard', env.DISPATCH_BIN || '', docsTmpDir], {
+    env: { PATH: process.env.PATH, ...env },
+    encoding: 'utf8',
+  });
+}
+
+test('promote-release deploy step refuses to report success when neither the dispatcher nor explicit deploy config is available', (t) => {
+  const promoteYml = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', '.github', 'workflows', 'promote-release.yml'),
+    'utf8',
+  );
+  const guard = extractDeployConfigGuard(promoteYml);
+  const docsTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-deploy-guard-'));
+  t.after(() => fs.rmSync(docsTmpDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(docsTmpDir, 'source', 'ops'), { recursive: true });
+  fs.writeFileSync(path.join(docsTmpDir, 'source', 'ops', 'prune.mjs'), '// prune\n');
+
+  const crlfGuard = extractDeployConfigGuard(promoteYml.replace(/\r?\n/g, '\r\n'));
+  assert.equal(crlfGuard, guard);
+  const crlfExplicit = runDeployGuard(
+    crlfGuard,
+    docsTmpDir,
+    {
+      CLOUD_WEB_PAGES_PROJECT: 'cdn-proj',
+      DOCS_PAGES_PROJECT: 'docs-proj',
+      WEBSITE_PAGES_PROJECT: 'site-proj',
+      PROMOTE_PRUNE_SCRIPT: 'ops/prune.mjs',
+    },
+  );
+  assert.equal(crlfExplicit.status, 0, crlfExplicit.stderr);
+  assert.match(crlfExplicit.stdout, /GUARD_PASSED/);
+
+  const none = runDeployGuard(guard, docsTmpDir, {});
+  assert.equal(none.status, 1);
+  assert.ok(!none.stdout.includes('GUARD_PASSED'));
+  assert.match(
+    none.stderr,
+    /missing: CLOUD_WEB_PAGES_PROJECT DOCS_PAGES_PROJECT WEBSITE_PAGES_PROJECT PROMOTE_PRUNE_SCRIPT/,
+  );
+
+  const partial = runDeployGuard(guard, docsTmpDir, {
+    CLOUD_WEB_PAGES_PROJECT: 'cdn-proj',
+    DOCS_PAGES_PROJECT: 'docs-proj',
+  });
+  assert.equal(partial.status, 1);
+  assert.match(partial.stderr, /missing: WEBSITE_PAGES_PROJECT PROMOTE_PRUNE_SCRIPT/);
+
+  const fullConfig = {
+    CLOUD_WEB_PAGES_PROJECT: 'cdn-proj',
+    DOCS_PAGES_PROJECT: 'docs-proj',
+    WEBSITE_PAGES_PROJECT: 'site-proj',
+  };
+  const badPrune = runDeployGuard(guard, docsTmpDir, { ...fullConfig, PROMOTE_PRUNE_SCRIPT: 'ops/absent.mjs' });
+  assert.equal(badPrune.status, 1);
+  assert.match(badPrune.stderr, /PROMOTE_PRUNE_SCRIPT does not name a regular file/);
+
+  const explicit = runDeployGuard(guard, docsTmpDir, { ...fullConfig, PROMOTE_PRUNE_SCRIPT: 'ops/prune.mjs' });
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.match(explicit.stdout, /GUARD_PASSED/);
+
+  const dispatched = runDeployGuard(guard, docsTmpDir, { DISPATCH_BIN: '/opaque/dispatch' });
+  assert.equal(dispatched.status, 0, dispatched.stderr);
+  assert.match(dispatched.stdout, /GUARD_PASSED/);
+
+  assert.ok(
+    !promoteYml.includes('prune-packages >/dev/null 2>&1 || true'),
+    'dispatcher prune failures must surface a visible warning',
+  );
+});

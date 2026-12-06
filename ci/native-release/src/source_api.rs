@@ -9,6 +9,8 @@ pub const MAX_JSON: usize = 1_048_576;
 pub const MAX_RECEIPT: usize = 16 * 1024 * 1024;
 pub const MAX_ENVELOPE: usize = 16_384;
 pub const MAX_PAGES: usize = 10;
+pub const EXPECTED_CI_MIGRATION_PATH_SHA256: &str =
+    "ea56cc4b4d7793e4aa3eb2c3bf0f1bca10ec0c79776685ca0be3ecf5f55df0f5";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -31,7 +33,13 @@ impl Role {
             Self::Status => "SOURCE_CI_STATUS_TOKEN",
         }
     }
-    fn allows(self, method: &str, endpoint: &str, source_repo: Option<&str>) -> bool {
+    fn allows(
+        self,
+        method: &str,
+        endpoint: &str,
+        source_repo: Option<&str>,
+        migration_path: Option<&str>,
+    ) -> bool {
         let public = "repos/omnisolo-llc/leapterm-release";
         let private_slug = source_repo.filter(|s| crate::input::valid_repo_slug(s));
         let private = private_slug.map(|slug| format!("repos/{slug}"));
@@ -56,13 +64,21 @@ impl Role {
                             .is_some_and(crate::input::valid_sha)
                         || endpoint
                             .strip_prefix(&format!("{private}/git/trees/"))
+                            .is_some_and(|rest| {
+                                crate::input::valid_sha(rest)
+                                    || rest
+                                        .strip_suffix("?recursive=1")
+                                        .is_some_and(crate::input::valid_sha)
+                            })
+                        || endpoint
+                            .strip_prefix(&format!("{private}/git/blobs/"))
                             .is_some_and(crate::input::valid_sha)
                         || endpoint
                             .strip_prefix(&format!("{public}/git/commits/"))
                             .is_some_and(crate::input::valid_sha)
-                        || endpoint.starts_with(&format!(
-                            "{private}/contents/scripts/release/public-ci-migration.json?ref="
-                        ))
+                        || migration_path.is_some_and(|path| {
+                            endpoint.starts_with(&format!("{private}/contents/{path}?ref="))
+                        })
                 }),
                 Self::ApprovalRead => endpoint
                     == format!("{public}/environments/source-ci-authority")
@@ -108,11 +124,15 @@ pub trait SourceApi {
     fn post_json(&mut self, endpoint: &str, body: &Value) -> Result<Value>;
     fn upload(&mut self, endpoint: &str, bytes: &[u8]) -> Result<()>;
     fn get_bytes(&mut self, endpoint: &str, maximum: usize) -> Result<Vec<u8>>;
+    fn migration_inventory_path(&self) -> Option<&str> {
+        None
+    }
 }
 /// No Debug implementation: the isolated environment contains one capability.
 pub struct GitHubApi {
     role: Role,
     source_repo: Option<String>,
+    migration_path: Option<String>,
     env: Environment,
     work: tempfile::TempDir,
     deadline: Option<u64>,
@@ -125,6 +145,10 @@ impl GitHubApi {
             .filter(|t| !t.is_empty() && t.len() <= 8192 && t.bytes().all(|b| b.is_ascii_graphic()))
             .ok_or("Source-CI capability unavailable")?;
         let source_repo = parent.get("SOURCE_REPOSITORY").cloned();
+        let migration_path = parent
+            .get("SOURCE_CI_MIGRATION_PATH")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && guards::safe_path(v));
         let work = tempfile::tempdir_in(work).map_err(|_| "Source-CI API workspace unavailable")?;
         let mut env = clean_environment(parent);
         env.insert("GH_TOKEN".into(), token.clone());
@@ -138,6 +162,7 @@ impl GitHubApi {
         Ok(Self {
             role,
             source_repo,
+            migration_path,
             env,
             work,
             deadline: None,
@@ -164,9 +189,12 @@ impl GitHubApi {
             || endpoint.contains(['\\', '#'])
             || endpoint.contains("/../")
             || endpoint.contains("/./")
-            || !self
-                .role
-                .allows(method, endpoint, self.source_repo.as_deref())
+            || !self.role.allows(
+                method,
+                endpoint,
+                self.source_repo.as_deref(),
+                self.migration_path.as_deref(),
+            )
             || max == 0
             || max > MAX_RECEIPT
         {
@@ -273,6 +301,9 @@ impl SourceApi for GitHubApi {
     }
     fn get_bytes(&mut self, endpoint: &str, maximum: usize) -> Result<Vec<u8>> {
         self.request("GET", endpoint, None, "application/octet-stream", maximum)
+    }
+    fn migration_inventory_path(&self) -> Option<&str> {
+        self.migration_path.as_deref()
     }
 }
 pub fn fields(value: &Value, names: &[&str]) -> Result<()> {

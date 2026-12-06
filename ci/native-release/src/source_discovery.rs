@@ -394,23 +394,71 @@ fn fresh_binding(
     {
         return Err("Source-CI builder gitlink changed");
     }
-    let mapping = source.get_json(&format!(
-        "{root}/contents/scripts/release/public-ci-migration.json?ref={head}"
-    ))?;
-    if mapping["type"] != "file"
-        || mapping["encoding"] != "base64"
-        || number(&mapping, "size")? > source_api::MAX_JSON as u64
+    let (encoded, expected_size) = if let Some(configured_path) =
+        source.migration_inventory_path().map(str::to_owned)
     {
-        return Err("Source-CI migration inventory unavailable");
-    }
-    let encoded = text(&mapping, "content")?;
+        let mapping = source.get_json(&format!("{root}/contents/{configured_path}?ref={head}"))?;
+        if mapping["type"] != "file"
+            || mapping["encoding"] != "base64"
+            || number(&mapping, "size")? > source_api::MAX_JSON as u64
+        {
+            return Err("Source-CI migration inventory unavailable");
+        }
+        (
+            text(&mapping, "content")?.to_owned(),
+            number(&mapping, "size")? as usize,
+        )
+    } else {
+        let commit = source.get_json(&format!("{root}/git/commits/{head}"))?;
+        if text(&commit, "sha")? != head {
+            return Err("Source-CI migration inventory unavailable");
+        }
+        let tree_sha = text(&commit["tree"], "sha")?;
+        if !crate::input::valid_sha(tree_sha) {
+            return Err("Source-CI migration inventory unavailable");
+        }
+        let tree = source.get_json(&format!("{root}/git/trees/{tree_sha}?recursive=1"))?;
+        let entries = tree["tree"]
+            .as_array()
+            .ok_or("Source-CI migration inventory unavailable")?;
+        let mut matched_blob: Option<String> = None;
+        for entry in entries {
+            if entry["type"] != "blob" {
+                continue;
+            }
+            let Some(entry_path) = entry["path"].as_str() else {
+                continue;
+            };
+            let digest = format!(
+                "{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(entry_path.as_bytes())
+            );
+            if digest == source_api::EXPECTED_CI_MIGRATION_PATH_SHA256 {
+                let blob_sha = text(entry, "sha")?;
+                if !crate::input::valid_sha(blob_sha) {
+                    return Err("Source-CI migration inventory unavailable");
+                }
+                matched_blob = Some(blob_sha.to_owned());
+                break;
+            }
+        }
+        let blob_sha = matched_blob.ok_or("Source-CI migration inventory unavailable")?;
+        let blob = source.get_json(&format!("{root}/git/blobs/{blob_sha}"))?;
+        if blob["encoding"] != "base64" || number(&blob, "size")? > source_api::MAX_JSON as u64 {
+            return Err("Source-CI migration inventory unavailable");
+        }
+        (
+            text(&blob, "content")?.to_owned(),
+            number(&blob, "size")? as usize,
+        )
+    };
     if encoded.len() > source_api::MAX_JSON * 2 {
         return Err("Source-CI inventory exceeds bound");
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded.replace(['\r', '\n'], ""))
         .map_err(|_| "Invalid Source-CI inventory encoding")?;
-    if bytes.len() != number(&mapping, "size")? as usize || bytes.len() > source_api::MAX_JSON {
+    if bytes.len() != expected_size || bytes.len() > source_api::MAX_JSON {
         return Err("Source-CI inventory size changed");
     }
     let mapping = crate::json::parse(&bytes)?;
