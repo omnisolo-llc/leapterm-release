@@ -4087,6 +4087,14 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
         wfSrc.includes('CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}'),
       'publish-agent-repo.yml publish_linux_repo must accept Cloudflare R2 API credentials',
     );
+    assert.match(wfSrc, /^\s*schedule:\s*\n\s*-\s*cron:\s*'[^']+'/m, 'publish-agent-repo.yml must declare a nightly cron schedule');
+    assert.match(wfSrc, /concurrency:\s*\n\s*group:\s*publish-agent-repo-\$\{\{\s*github\.ref\s*\}\}/m, 'publish-agent-repo.yml must serialize concurrent runs per ref');
+    assert.match(wfSrc, /version:\s*\n\s*description:[^\n]*\n\s*required:\s*false\s*\n\s*default:\s*''/m, 'publish-agent-repo.yml version input must be optional with empty default for nightly schedules');
+    assert.ok(wfSrc.includes('resolve-agent-version --expected "$INPUT_VERSION"'), 'publish-agent-repo.yml resolve job must resolve crate version via opaque private dispatcher');
+    assert.ok(wfSrc.includes('needs: [resolve]'), 'publish-agent-repo.yml build_linux must depend on resolve');
+    assert.ok(wfSrc.includes('needs: [resolve, build_linux]'), 'publish-agent-repo.yml publish_linux_repo must depend on resolve and build_linux');
+    assert.ok(wfSrc.includes('${{ needs.resolve.outputs.version }}'), 'publish-agent-repo.yml must propagate resolved crate version to build and R2 publish jobs');
+    assert.ok(wfSrc.includes('${{ needs.resolve.outputs.source_sha }}'), 'publish-agent-repo.yml must pin resolved source_sha across build_linux matrix jobs');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
