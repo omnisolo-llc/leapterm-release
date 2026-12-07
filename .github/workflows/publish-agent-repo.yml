@@ -1,11 +1,14 @@
 name: Publish Leap Agent Linux APT/RPM Repository
 
 on:
+  schedule:
+    - cron: '23 6 * * *'
   workflow_dispatch:
     inputs:
       version:
-        description: Leap Agent version to build and publish (e.g. 0.1.7)
-        required: true
+        description: Leap Agent version to build and publish (defaults to crate version)
+        required: false
+        default: ''
         type: string
       source_ref:
         description: Source commit SHA or branch in private repository (defaults to main)
@@ -22,13 +25,131 @@ on:
           - amd64
           - arm64
 
+concurrency:
+  group: publish-agent-repo-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  resolve:
+    name: Resolve leap-agent release inputs
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
+    environment: downloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      version: ${{ steps.resolve.outputs.version }}
+      architectures: ${{ steps.resolve.outputs.architectures }}
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Resolve source commit and crate version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+          INPUT_ARCHITECTURES: ${{ inputs.architectures || 'amd64,arm64' }}
+          PUBLIC_CI_DISPATCH: ${{ secrets.PUBLIC_CI_DISPATCH || vars.PUBLIC_CI_DISPATCH }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          case "$INPUT_ARCHITECTURES" in
+            amd64,arm64|amd64|arm64) ;;
+            *) echo "Error: unsupported architectures selector" >&2; exit 2 ;;
+          esac
+          WORK_ROOT="$(realpath -e "$(mktemp -d "${RUNNER_TEMP}/leap-agent-resolve-XXXXXX")")"
+          chmod 700 "$WORK_ROOT"
+          trap 'rm -rf "$WORK_ROOT"' EXIT
+          umask 022
+          SRC_DIR="$(realpath -m "$WORK_ROOT/source")"
+          git init -q "$SRC_DIR"
+          git -C "$SRC_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
+          GIT_AUTH="$(printf 'x-access-token:%s' "$PRIVATE_RELEASE_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${GIT_AUTH}"
+          env \
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH}" \
+            git -C "$SRC_DIR" fetch --depth=1 -q origin "$INPUT_SOURCE_REF"
+          unset GIT_AUTH
+          git -C "$SRC_DIR" checkout --detach -q FETCH_HEAD
+          RESOLVED_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          echo "::add-mask::${RESOLVED_SHA}"
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Error: invalid resolved source SHA" >&2
+            exit 1
+          fi
+          DISPATCH_BIN="$(node -e '
+            const { execFileSync } = require("node:child_process");
+            const { createHash } = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const src = process.argv[1];
+            const override = String(process.env.PUBLIC_CI_DISPATCH || "").trim();
+            const expected = "262fb0e8dcbf7b2c54725cf5ad2bc01accd81cc2bd11082bc64fcac78b09eb11";
+            const safeRegular = (rel) => {
+              if (!rel || rel.startsWith("/") || rel.split("/").some((p) => !p || p === "." || p === "..")) return null;
+              const full = path.join(src, rel);
+              try {
+                const st = fs.lstatSync(full);
+                if (st.isFile() && !st.isSymbolicLink()) return full;
+              } catch {}
+              return null;
+            };
+            if (override) {
+              const p = safeRegular(override);
+              if (!p) {
+                process.stderr.write("Error: PUBLIC_CI_DISPATCH override does not name a regular tracked file in the source checkout\n");
+                process.exit(1);
+              }
+              process.stdout.write(p);
+              process.exit(0);
+            }
+            const files = execFileSync("git", ["-C", src, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 })
+              .split("\0")
+              .filter(Boolean);
+            for (const rel of files) {
+              if (createHash("sha256").update(rel).digest("hex") === expected) {
+                const p = safeRegular(rel);
+                if (p) {
+                  process.stdout.write(p);
+                  process.exit(0);
+                }
+              }
+            }
+            process.stderr.write("Error: source checkout provides no private CI dispatcher\n");
+            process.exit(1);
+          ' "$SRC_DIR")" || { echo "Error: private CI dispatcher resolution failed" >&2; exit 1; }
+          RESOLVED_VERSION="$(env GITHUB_SHA="$RESOLVED_SHA" bash "$DISPATCH_BIN" resolve-agent-version --expected "$INPUT_VERSION")"
+          if [[ ! "$RESOLVED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: resolved leap-agent version is not valid semver: ${RESOLVED_VERSION}" >&2
+            exit 1
+          fi
+          echo "Resolved leap-agent release version: ${RESOLVED_VERSION}"
+          {
+            echo "source_sha=${RESOLVED_SHA}"
+            echo "version=${RESOLVED_VERSION}"
+            echo "architectures=${INPUT_ARCHITECTURES}"
+          } >> "$GITHUB_OUTPUT"
+
   build_linux:
     name: Build Linux leap-agent (${{ matrix.arch }})
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     timeout-minutes: 90
     defaults:
@@ -61,7 +182,7 @@ jobs:
           package-manager-cache: false
       - name: Install Linux build and packaging dependencies
         env:
-          INPUT_ARCHITECTURES: ${{ inputs.architectures }}
+          INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
           MATRIX_ARCH: ${{ matrix.arch }}
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_MUSL_TARGET: ${{ matrix.musl_target }}
@@ -88,9 +209,9 @@ jobs:
           fi
       - name: Build and stage Linux agent candidate packages
         env:
-          INPUT_ARCHITECTURES: ${{ inputs.architectures }}
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
+          INPUT_VERSION: ${{ needs.resolve.outputs.version }}
+          INPUT_SOURCE_REF: ${{ needs.resolve.outputs.source_sha }}
           MATRIX_ARCH: ${{ matrix.arch }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_TARGET: ${{ matrix.target }}
@@ -223,8 +344,8 @@ jobs:
 
   publish_linux_repo:
     name: Sign and Publish Multi-Arch APT/RPM Repository to R2
-    needs: [build_linux]
-    if: ${{ !cancelled() && needs.build_linux.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve, build_linux]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.build_linux.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: package-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -250,8 +371,8 @@ jobs:
           sudo apt-get install -y dpkg-dev apt-utils rpm createrepo-c gnupg
       - name: Sign multi-arch APT/RPM repositories and publish to Cloudflare R2
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_ARCHITECTURES: ${{ inputs.architectures }}
+          INPUT_VERSION: ${{ needs.resolve.outputs.version }}
+          INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}

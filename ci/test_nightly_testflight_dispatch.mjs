@@ -858,6 +858,7 @@ test('nightly-testflight.yml runs all 13 pre-release CI stages before dispatch w
   }
   assert.match(content, /REQUIRE_SOURCE_CI_GATE:\s*'true'/);
   assert.match(content, /needs\.source_ci_gate\.result == 'success'/);
+  assert.match(content, /max-parallel:\s*13\b/);
   assert.match(content, /bash ci\/native-release\/run\.sh pre-release-ci/);
   assert.match(content, /bash ci\/native-release\/run\.sh retain-nightly-diagnostics/);
   assert.match(content, /Required Reviewers/i);

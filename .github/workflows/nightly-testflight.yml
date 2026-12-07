@@ -120,7 +120,7 @@ jobs:
     if: ${{ !cancelled() && needs.policy.result == 'success' && needs.resolve_nightly.result == 'success' && needs.resolve_nightly.outputs.skip_duplicate != 'true' && needs.resolve_nightly.outputs.already_verified != 'true' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 13
       matrix:
         stage:
           - source
