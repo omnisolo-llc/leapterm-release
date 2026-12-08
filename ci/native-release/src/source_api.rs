@@ -9,6 +9,10 @@ pub const MAX_JSON: usize = 1_048_576;
 pub const MAX_RECEIPT: usize = 16 * 1024 * 1024;
 pub const MAX_ENVELOPE: usize = 16_384;
 pub const MAX_PAGES: usize = 10;
+pub const EXPECTED_CI_MIGRATION_TREE_PREFIX_SHA256S: &[&str] = &[
+    "8c5967fd8486f34493710cc39b240aad46536cf4ee421ffd0479e6542db03e36",
+    "738cff26e36d290aec109d76d56425fdf8ba8ac9c4aae6b8ecc65b79d484e6ec",
+];
 pub const EXPECTED_CI_MIGRATION_PATH_SHA256: &str =
     "ea56cc4b4d7793e4aa3eb2c3bf0f1bca10ec0c79776685ca0be3ecf5f55df0f5";
 
@@ -64,12 +68,7 @@ impl Role {
                             .is_some_and(crate::input::valid_sha)
                         || endpoint
                             .strip_prefix(&format!("{private}/git/trees/"))
-                            .is_some_and(|rest| {
-                                crate::input::valid_sha(rest)
-                                    || rest
-                                        .strip_suffix("?recursive=1")
-                                        .is_some_and(crate::input::valid_sha)
-                            })
+                            .is_some_and(crate::input::valid_sha)
                         || endpoint
                             .strip_prefix(&format!("{private}/git/blobs/"))
                             .is_some_and(crate::input::valid_sha)
