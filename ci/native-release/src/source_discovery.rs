@@ -417,8 +417,55 @@ fn fresh_binding(
         if !crate::input::valid_sha(tree_sha) {
             return Err("Source-CI migration inventory unavailable");
         }
-        let tree = source.get_json(&format!("{root}/git/trees/{tree_sha}?recursive=1"))?;
-        let entries = tree["tree"]
+        let mut current_tree_sha = tree_sha.to_owned();
+        let mut current_prefix = String::new();
+        for &expected_prefix_hash in source_api::EXPECTED_CI_MIGRATION_TREE_PREFIX_SHA256S {
+            let tree = source.get_json(&format!("{root}/git/trees/{current_tree_sha}"))?;
+            if tree["truncated"] == Value::Bool(true) {
+                return Err("Source-CI migration inventory unavailable");
+            }
+            let entries = tree["tree"]
+                .as_array()
+                .ok_or("Source-CI migration inventory unavailable")?;
+            let mut next_level: Option<(String, String)> = None;
+            for entry in entries {
+                if entry["type"] != "tree" {
+                    continue;
+                }
+                let Some(entry_name) = entry["path"].as_str() else {
+                    continue;
+                };
+                if entry_name.is_empty() || entry_name.contains('/') {
+                    continue;
+                }
+                let candidate_path = if current_prefix.is_empty() {
+                    entry_name.to_owned()
+                } else {
+                    format!("{current_prefix}/{entry_name}")
+                };
+                let digest = format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(candidate_path.as_bytes())
+                );
+                if digest == expected_prefix_hash {
+                    let sub_sha = text(entry, "sha")?;
+                    if !crate::input::valid_sha(sub_sha) {
+                        return Err("Source-CI migration inventory unavailable");
+                    }
+                    next_level = Some((sub_sha.to_owned(), candidate_path));
+                    break;
+                }
+            }
+            let (next_sha, next_prefix) =
+                next_level.ok_or("Source-CI migration inventory unavailable")?;
+            current_tree_sha = next_sha;
+            current_prefix = next_prefix;
+        }
+        let leaf_tree = source.get_json(&format!("{root}/git/trees/{current_tree_sha}"))?;
+        if leaf_tree["truncated"] == Value::Bool(true) {
+            return Err("Source-CI migration inventory unavailable");
+        }
+        let entries = leaf_tree["tree"]
             .as_array()
             .ok_or("Source-CI migration inventory unavailable")?;
         let mut matched_blob: Option<String> = None;
@@ -426,12 +473,20 @@ fn fresh_binding(
             if entry["type"] != "blob" {
                 continue;
             }
-            let Some(entry_path) = entry["path"].as_str() else {
+            let Some(entry_name) = entry["path"].as_str() else {
                 continue;
+            };
+            if entry_name.is_empty() || entry_name.contains('/') {
+                continue;
+            }
+            let candidate_path = if current_prefix.is_empty() {
+                entry_name.to_owned()
+            } else {
+                format!("{current_prefix}/{entry_name}")
             };
             let digest = format!(
                 "{:x}",
-                <sha2::Sha256 as sha2::Digest>::digest(entry_path.as_bytes())
+                <sha2::Sha256 as sha2::Digest>::digest(candidate_path.as_bytes())
             );
             if digest == source_api::EXPECTED_CI_MIGRATION_PATH_SHA256 {
                 let blob_sha = text(entry, "sha")?;

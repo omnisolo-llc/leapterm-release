@@ -959,3 +959,103 @@ fn owned_http_ordinary_release_subtree_requires_exact_public_builder_commit_tree
     );
     assert!(fresh_source(&mut source, &request("rust"), &approval()).is_err());
 }
+
+#[test]
+fn migration_inventory_fallback_walks_non_recursive_trees_without_exceeding_max_json() {
+    let fixture = Fixture::start();
+    let dir = tempfile::tempdir().unwrap();
+    trusted_metadata(&fixture, &approval_value());
+
+    let head = "a".repeat(40);
+    let root_tree = "2".repeat(40);
+    let level1_tree = "3".repeat(40);
+    let level2_tree = "4".repeat(40);
+    let blob_sha = "5".repeat(40);
+    let mapping = json!({
+        "schema": 1,
+        "source_revision": head,
+        "inventory_sha256": "d".repeat(64),
+        "jobs": [{"id": "fixture-only"}],
+    })
+    .to_string();
+
+    fixture.response(
+        "GET",
+        &format!("/repos/example-org/private-source/git/commits/{head}"),
+        json!({"sha": head, "tree": {"sha": root_tree}}),
+    );
+    fixture.response(
+        "GET",
+        &format!("/repos/example-org/private-source/git/trees/{root_tree}"),
+        json!({
+            "sha": root_tree,
+            "truncated": false,
+            "tree": [
+                {"path": "scripts", "mode": "040000", "type": "tree", "sha": level1_tree}
+            ]
+        }),
+    );
+    fixture.response(
+        "GET",
+        &format!("/repos/example-org/private-source/git/trees/{level1_tree}"),
+        json!({
+            "sha": level1_tree,
+            "truncated": false,
+            "tree": [
+                {"path": "release", "mode": "040000", "type": "tree", "sha": level2_tree}
+            ]
+        }),
+    );
+    fixture.response(
+        "GET",
+        &format!("/repos/example-org/private-source/git/trees/{level2_tree}"),
+        json!({
+            "sha": level2_tree,
+            "truncated": false,
+            "tree": [
+                {"path": "public-ci-migration.json", "mode": "100644", "type": "blob", "sha": blob_sha}
+            ]
+        }),
+    );
+    fixture.response(
+        "GET",
+        &format!("/repos/example-org/private-source/git/blobs/{blob_sha}"),
+        json!({
+            "encoding": "base64",
+            "size": mapping.len(),
+            "content": base64::engine::general_purpose::STANDARD.encode(&mapping),
+        }),
+    );
+
+    let mut env = fixture.environment(dir.path());
+    env.remove("SOURCE_CI_MIGRATION_PATH");
+    let mut source = GitHubApi::new(&env, dir.path(), Role::SourceRead).unwrap();
+    let observed = fresh_source(&mut source, &request("rust"), &approval()).unwrap();
+    assert_eq!(observed["head_sha"], head);
+
+    let recorded = fixture.requests.lock().unwrap().clone();
+    assert!(
+        recorded.iter().all(|r| !r.path.contains("recursive=1")),
+        "fallback tree walk must never request unbounded ?recursive=1 trees"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r.path.ends_with(&format!("/git/trees/{level2_tree}"))),
+        "fallback tree walk must traverse non-recursive directory levels"
+    );
+
+    // Truncated intermediate or leaf trees must fail closed.
+    fixture.response(
+        "GET",
+        &format!("/repos/example-org/private-source/git/trees/{level2_tree}"),
+        json!({
+            "sha": level2_tree,
+            "truncated": true,
+            "tree": [
+                {"path": "public-ci-migration.json", "mode": "100644", "type": "blob", "sha": blob_sha}
+            ]
+        }),
+    );
+    assert!(fresh_source(&mut source, &request("rust"), &approval()).is_err());
+}
