@@ -1,17 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import {
+  ALLOWED_VERIFY_TARGETS,
+  buildGhDispatchEnv,
+  buildReleaseWorkflowArgs,
+  PUBLIC_RELEASE_REPO,
+  resolveGithubToken,
+} from './dispatch-common.mjs';
 
-export const VALID_TRACKS = Object.freeze([
-  'all',
-  'fast',
-  'slow',
-  'linux',
-  'windows',
-  'macos',
-  'android',
-  'web',
-  'ios',
-]);
+export const VALID_TRACKS = ALLOWED_VERIFY_TARGETS;
 
 export function parseTag(rawTag) {
   if (!rawTag || typeof rawTag !== 'string') {
@@ -61,31 +58,21 @@ export function parseTag(rawTag) {
 export function buildDispatchArguments({
   parsed,
   buildNumber = parsed?.buildNumber || process.env.GITHUB_RUN_NUMBER || '1',
-  repo = process.env.GITHUB_REPOSITORY || 'omnisolo-llc/leapterm-release',
+  repo = process.env.GITHUB_REPOSITORY || PUBLIC_RELEASE_REPO,
   ref = 'main',
 }) {
   const finalBuildNumber = parsed?.buildNumber || buildNumber;
-  const args = [
-    'workflow',
-    'run',
-    'release.yml',
-    '-R',
-    repo,
-    '--ref',
+  const args = buildReleaseWorkflowArgs({
+    publicRepo: repo,
     ref,
-    '-f',
-    'release_route=option1',
-    '-f',
-    `build_only=${parsed.buildOnly}`,
-    '-f',
-    `verify_target=${parsed.track}`,
-    '-f',
-    `version=${parsed.version}`,
-    '-f',
-    `build_number=${finalBuildNumber}`,
-    '-f',
-    `auto_promote=${parsed.autoPromote}`,
-  ];
+    fields: [
+      `build_only=${parsed.buildOnly}`,
+      `verify_target=${parsed.track}`,
+      `version=${parsed.version}`,
+      `build_number=${finalBuildNumber}`,
+      `auto_promote=${parsed.autoPromote}`,
+    ],
+  });
   if (!parsed.buildOnly) {
     args.push('-f', 'ios_action=upload');
   }
@@ -93,33 +80,14 @@ export function buildDispatchArguments({
 }
 
 export function buildTagFlowGhEnv(token, env = process.env) {
-  const minimal = {
-    GH_TOKEN: token,
-  };
-  for (const key of [
-    'PATH',
-    'HOME',
-    'TMPDIR',
-    'TMP',
-    'TEMP',
-    'SYSTEMROOT',
-    'COMSPEC',
-    'USERPROFILE',
-    'LANG',
-    'LC_ALL',
-  ]) {
-    if (env[key] !== undefined && env[key] !== '') {
-      minimal[key] = env[key];
-    }
-  }
-  return minimal;
+  return buildGhDispatchEnv(env, token);
 }
 
 export async function dispatchTagFlow({
   tag = process.env.GITHUB_REF_NAME || process.env.GITHUB_REF || '',
   buildNumber = process.env.GITHUB_RUN_NUMBER || '1',
-  repo = process.env.GITHUB_REPOSITORY || 'omnisolo-llc/leapterm-release',
-  token = process.env.PRIVATE_RELEASE_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '',
+  repo = process.env.GITHUB_REPOSITORY || PUBLIC_RELEASE_REPO,
+  token = resolveGithubToken(process.env, { preferPrivate: true }),
   actor = process.env.GITHUB_ACTOR || '',
   execFileImpl = execFileSync,
 } = {}) {
