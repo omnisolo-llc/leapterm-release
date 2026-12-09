@@ -15,8 +15,7 @@ pub fn request_from_environment(env: &Environment) -> Result<SourceCiRequest> {
             .ok_or("Source-CI request missing")?
             .as_bytes(),
     )?;
-    if request.shard_index != 0
-        || request.shard_count != 1
+    if !ci_request::valid_shard_spec(&request.stage, request.shard_index, request.shard_count)
         || env.get("GITHUB_SHA") != Some(&request.identity.builder_sha)
         || env.get("GITHUB_RUN_ID") != Some(&request.identity.run_id)
         || env.get("GITHUB_RUN_ATTEMPT") != Some(&request.identity.attempt)

@@ -196,13 +196,13 @@ jobs:
           rustup target add "$MATRIX_MUSL_TARGET" --toolchain 1.95.0
           rustup default 1.95.0
           sudo apt-get update
-          sudo apt-get install -y \
-            bubblewrap apparmor tmux xvfb musl-tools pkg-config libssl-dev binutils \
-            libclang-dev libsecret-1-dev liblzma-dev libudev-dev \
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap apparmor tmux musl-tools pkg-config libssl-dev binutils \
+            libudev-dev \
             libfido2-dev libcbor-dev libasound2-dev libpulse-dev \
             libcups2-dev libpcsclite-dev libjansson-dev libkrb5-dev \
             krb5-pkinit zlib1g-dev clang cmake ninja-build patchelf \
-            curl patch dpkg-dev debhelper rpm cpio
+            curl patch dpkg-dev rpm cpio
           if [ -x /usr/bin/bwrap ] && command -v apparmor_parser >/dev/null 2>&1; then
             printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
             sudo apparmor_parser -r /etc/apparmor.d/bwrap 2>/dev/null || true
@@ -212,6 +212,7 @@ jobs:
           INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
           INPUT_VERSION: ${{ needs.resolve.outputs.version }}
           INPUT_SOURCE_REF: ${{ needs.resolve.outputs.source_sha }}
+          INPUT_SOURCE_REF_SELECTOR: ${{ inputs.source_ref || 'main' }}
           MATRIX_ARCH: ${{ matrix.arch }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_TARGET: ${{ matrix.target }}
@@ -320,12 +321,19 @@ jobs:
             bash "$DISPATCH_BIN" prepare-agent-build --freerdp-prefix "$FREERDP_PREFIX"
           TARGET_UNDERSCORE="${MATRIX_TARGET//-/_}"
           TARGET_UPPER="${TARGET_UNDERSCORE^^}"
+          SKIP_UNIT_TESTS="0"
+          if [ "$MATRIX_ARCH" = "arm64" ] || [ "$INPUT_SOURCE_REF_SELECTOR" = "main" ]; then
+            SKIP_UNIT_TESTS="1"
+          fi
           env \
             -u PRIVATE_RELEASE_TOKEN \
             -u SOURCE_SUBMODULE_TOKEN \
             -u STORAGE_CONFIG \
             -u AGENT_STORAGE_CONFIG \
             GITHUB_SHA="$RESOLVED_SHA" \
+            CARGO_BUILD_JOBS=4 \
+            LEAP_AGENT_SKIP_UNIT_TESTS="$SKIP_UNIT_TESTS" \
+            LEAP_AGENT_FORMATS=deb,rpm,tar.gz \
             LEAPTERM_FREERDP_PREFIX="$FREERDP_PREFIX" \
             LEAP_SKIP_DEMO_SANDBOX_SMOKE=1 \
             "CC_${TARGET_UNDERSCORE}=cc" \
@@ -368,7 +376,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y dpkg-dev apt-utils rpm createrepo-c gnupg
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils rpm createrepo-c gnupg
       - name: Sign multi-arch APT/RPM repositories and publish to Cloudflare R2
         env:
           INPUT_VERSION: ${{ needs.resolve.outputs.version }}

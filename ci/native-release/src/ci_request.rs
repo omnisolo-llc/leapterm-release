@@ -31,6 +31,37 @@ pub const CI_STAGES: [&str; 13] = [
     "agent-lifecycle",
 ];
 
+pub const MAX_CI_CELLS: usize = 17;
+
+pub fn ci_cargo_build_jobs() -> String {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+        .to_string()
+}
+
+pub fn approved_shard_count(stage: &str) -> u16 {
+    match stage {
+        "flutter-vm" => 3,
+        "rust" | "web" => 2,
+        _ => 1,
+    }
+}
+
+pub fn valid_shard_spec(stage: &str, shard_index: u16, shard_count: u16) -> bool {
+    CI_STAGES.contains(&stage)
+        && (shard_count == 1 || shard_count == approved_shard_count(stage))
+        && shard_index < shard_count
+}
+
+pub fn job_name(stage: &str, shard_index: u16, shard_count: u16) -> String {
+    if shard_count <= 1 {
+        format!("ci [{stage}]")
+    } else {
+        format!("ci [{stage} ({}/{shard_count})]", shard_index + 1)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineIdentity {
@@ -61,6 +92,7 @@ impl PipelineIdentity {
         Ok(result)
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceCiRequest {
@@ -194,7 +226,7 @@ pub fn ci_child_environment(
         ("GITHUB_RUN_ATTEMPT", request.identity.attempt.clone()),
         ("GITHUB_REPOSITORY", BUILDER_REPOSITORY.into()),
         ("CI", "true".into()),
-        ("CARGO_BUILD_JOBS", "2".into()),
+        ("CARGO_BUILD_JOBS", ci_cargo_build_jobs()),
         ("RUST_TEST_THREADS", "1".into()),
         ("FLUTTER_SUPPRESS_ANALYTICS", "true".into()),
         ("LEAP_REQUIRE_RELEASE_CONFIG", "true".into()),
@@ -218,6 +250,7 @@ pub fn ci_child_environment(
             predecessor.clone(),
         );
     }
+    crate::forward_public_toolchain_caches(parent, &mut result);
     Ok(result)
 }
 fn read(path: &Path, max: u64) -> Result<Vec<u8>> {

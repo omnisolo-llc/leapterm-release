@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 
 import {
   GHCR_CONTAINER_REGISTRY,
@@ -39,6 +40,8 @@ import {
   executeEnvironmentRollout,
   filterPublicDownloadLinks,
   filterPublicProvenance,
+  ipaHasShebangFlutterAssetTxt,
+  isExpiredPlayEditError,
   loadStoreListings,
   maskSensitiveJsonObject,
   mergeAppleSigningConfig,
@@ -1191,7 +1194,8 @@ test('release and promote-release workflows wire staging/production rollout and 
   );
   assert.match(releaseYml, /-f rollout_environment=none/);
   assert.match(releaseYml, /-f publish_github_release=false/);
-  assert.match(releaseYml, /-f publish_github_release=true/);
+  assert.match(releaseYml, /PUBLISH_PUBLIC_RELEASE="true"/);
+  assert.match(releaseYml, /-f publish_github_release="\$\{PUBLISH_PUBLIC_RELEASE\}"/);
 });
 
 function makeRolloutSourceFixture(t) {
@@ -2552,6 +2556,8 @@ test('promoteIosToAppStoreConnect sanitizes script shebang from flutter_assets a
     const ipaPath = path.join(tempDir, 'candidate.ipa');
     const zipBuf = createZipBuffer({
       'Payload/Runner.app/Info.plist': 'plist-data',
+      'Payload/Runner.app/Frameworks/App.framework/flutter_assets/assets/ai-task-cache-keep-alive.txt':
+        '#!/bin/sh\necho "running keep alive"\n',
     });
     fs.writeFileSync(ipaPath, zipBuf);
 
@@ -4047,9 +4053,16 @@ test('publish-agent-repo.mjs stages candidates with SigV4, builds multi-arch APT
     assert.ok(!wfSrc.includes('actions/download-artifact'), 'publish-agent-repo.yml must not use actions/download-artifact');
     assert.ok(wfSrc.includes('environment: downloads'));
     assert.ok(wfSrc.includes('environment: package-signing'));
-    for (const pkg of ['libcups2-dev', 'libclang-dev', 'libsecret-1-dev', 'liblzma-dev', 'binutils', 'debhelper', 'musl-tools', 'bubblewrap', 'tmux', 'xvfb']) {
+    assert.ok(wfSrc.includes('apt-get install -y --no-install-recommends'), 'publish-agent-repo.yml must pass --no-install-recommends');
+    for (const pkg of ['libcups2-dev', 'binutils', 'musl-tools', 'bubblewrap', 'tmux', 'dpkg-dev', 'rpm', 'cpio']) {
       assert.ok(wfSrc.includes(pkg), `publish-agent-repo.yml must install ${pkg} for FreeRDP and Linux agent builds`);
     }
+    for (const dropped of ['xvfb', 'libclang-dev', 'libsecret-1-dev', 'debhelper', 'liblzma-dev']) {
+      assert.ok(!wfSrc.includes(dropped), `publish-agent-repo.yml must drop unused apt package ${dropped}`);
+    }
+    assert.ok(wfSrc.includes('CARGO_BUILD_JOBS=4'), 'publish-agent-repo.yml must pass CARGO_BUILD_JOBS=4');
+    assert.ok(wfSrc.includes('LEAP_AGENT_FORMATS=deb,rpm,tar.gz'), 'publish-agent-repo.yml must pass LEAP_AGENT_FORMATS=deb,rpm,tar.gz');
+    assert.ok(wfSrc.includes('LEAP_AGENT_SKIP_UNIT_TESTS='), 'publish-agent-repo.yml must wire LEAP_AGENT_SKIP_UNIT_TESTS');
     assert.ok(wfSrc.includes('/etc/apparmor.d/bwrap'), 'publish-agent-repo.yml must install scoped AppArmor bwrap profile');
     assert.ok(!wfSrc.includes('chmod u+s /usr/bin/bwrap'), 'publish-agent-repo.yml must not setuid bwrap');
     assert.ok(!wfSrc.includes('kernel.apparmor_restrict_unprivileged_userns=0'), 'publish-agent-repo.yml must not globally disable AppArmor userns');
@@ -4254,28 +4267,10 @@ test('publish-agent-repo.mjs handles github-release-assets STORAGE_CONFIG withou
       arches: ['amd64', 'arm64'],
     });
 
-    // Without R2 credentials, deliverSignedPlan preserves signed bundle on agent-repo-signed-777 before failing.
+    // With Cloudflare R2 REST credentials, deliverSignedPlan uploads atomically,
+    // skips building/uploading the ~450MB fallback agent-repo-signed-* tarball, and cleans up stage drafts.
     const deliveryWork = path.join(workRoot, 'delivery');
     fs.mkdirSync(deliveryWork, { recursive: true });
-    await assert.rejects(
-      pub.deliverSignedPlan({
-        plan,
-        version: '0.1.7',
-        arches: ['amd64', 'arm64'],
-        runId: '777',
-        publicArmor: '-----BEGIN PGP PUBLIC KEY BLOCK-----\n',
-        stageBackend,
-        publishBackend: pub.resolveR2PublishBackend(ghStorageEnv),
-        workDir: deliveryWork,
-        cleanupReleases: fetched.draftReleaseIds,
-        verifyLive: false,
-      }),
-      /No public R2 upload credentials configured.*agent-repo-signed-777/,
-    );
-    const signedRel = releases.find(r => r.tag_name === 'agent-repo-signed-777');
-    assert.ok(signedRel && signedRel.assets.some(a => a.name === 'signed-agent-repo-v0.1.7-777.tar.gz'));
-
-    // With Cloudflare R2 REST credentials, deliverSignedPlan uploads atomically and cleans up stage drafts.
     const cfWriter = pub.resolveR2PublishBackend({
       ...ghStorageEnv,
       CLOUDFLARE_API_TOKEN: 'cf-tok-test',
@@ -4300,6 +4295,55 @@ test('publish-agent-repo.mjs handles github-release-assets STORAGE_CONFIG withou
     assert.ok(r2Stored.has('leap-agent/apt/dists/stable/InRelease'));
     assert.ok(r2Stored.has('leap-agent/release.json'));
     assert.equal(releases.length, 0);
+    assert.ok(
+      !fs.existsSync(path.join(deliveryWork, 'signed-agent-repo-v0.1.7-777.tar.gz')),
+      'happy-path R2 upload must not build the ~450MB fallback signed tarball',
+    );
+
+    // Without R2 credentials, deliverSignedPlan preserves signed bundle on agent-repo-signed-777 before failing.
+    await assert.rejects(
+      pub.deliverSignedPlan({
+        plan,
+        version: '0.1.7',
+        arches: ['amd64', 'arm64'],
+        runId: '777',
+        publicArmor: '-----BEGIN PGP PUBLIC KEY BLOCK-----\n',
+        stageBackend,
+        publishBackend: pub.resolveR2PublishBackend(ghStorageEnv),
+        workDir: deliveryWork,
+        cleanupReleases: [],
+        verifyLive: false,
+      }),
+      /No public R2 upload credentials configured.*agent-repo-signed-777/,
+    );
+    const signedRel = releases.find(r => r.tag_name === 'agent-repo-signed-777');
+    assert.ok(signedRel && signedRel.assets.some(a => a.name === 'signed-agent-repo-v0.1.7-777.tar.gz'));
+
+    // When R2 upload fails mid-flight, deliverSignedPlan preserves the fallback draft for recovery.
+    const failingWriter = pub.resolveR2PublishBackend({
+      ...ghStorageEnv,
+      CLOUDFLARE_API_TOKEN: 'cf-tok-test',
+      CLOUDFLARE_ACCOUNT_ID: 'acct-test',
+      CLOUDFLARE_API_BASE: 'http://127.0.0.1:1',
+      R2_BUCKET: 'leapterm-release',
+    });
+    await assert.rejects(
+      pub.deliverSignedPlan({
+        plan,
+        version: '0.1.7',
+        arches: ['amd64', 'arm64'],
+        runId: '778',
+        publicArmor: '-----BEGIN PGP PUBLIC KEY BLOCK-----\n',
+        stageBackend,
+        publishBackend: failingWriter,
+        workDir: deliveryWork,
+        cleanupReleases: [],
+        verifyLive: false,
+      }),
+      /agent-repo-signed-778/,
+    );
+    const failedFallbackRel = releases.find(r => r.tag_name === 'agent-repo-signed-778');
+    assert.ok(failedFallbackRel && failedFallbackRel.assets.some(a => a.name === 'signed-agent-repo-v0.1.7-778.tar.gz'));
 
     // Also verify replay via uploadSignedBundle from archived tarball.
     r2Stored.clear();
@@ -4706,4 +4750,323 @@ test('promote-release deploy step refuses to report success when neither the dis
     !promoteYml.includes('prune-packages >/dev/null 2>&1 || true'),
     'dispatcher prune failures must surface a visible warning',
   );
+});
+
+test('assertStoreTrackIsolation allows publish_github_release + internal ONLY when rollout_environment is none', () => {
+  assert.doesNotThrow(() =>
+    assertStoreTrackIsolation({
+      rolloutEnvironment: 'none',
+      publishGithubRelease: true,
+      androidStoreAction: 'internal',
+    }),
+  );
+  assert.doesNotThrow(() =>
+    assertStoreTrackIsolation({
+      rolloutEnvironment: 'none',
+      publishGithubRelease: true,
+      iosStoreAction: 'internal',
+      androidStoreAction: 'internal',
+    }),
+  );
+  for (const disallowed of [
+    { rolloutEnvironment: 'auto', publishGithubRelease: true, androidStoreAction: 'internal' },
+    { rolloutEnvironment: 'staging', publishGithubRelease: true, androidStoreAction: 'internal' },
+    { rolloutEnvironment: 'production', publishGithubRelease: true, androidStoreAction: 'internal' },
+    { rolloutEnvironment: 'none', publishGithubRelease: true, androidStoreAction: 'alpha' },
+    { rolloutEnvironment: 'none', publishGithubRelease: true, androidStoreAction: 'beta' },
+    { rolloutEnvironment: 'none', publishGithubRelease: true, iosStoreAction: 'internal', androidStoreAction: 'production' },
+  ]) {
+    assert.throws(
+      () => assertStoreTrackIsolation(disallowed),
+      /Cannot (?:publish public GitHub Release|mix pre-release store tracks|target production)/,
+    );
+  }
+});
+
+test('promote-release.yml decouples independent Apple tracks, removes redundant Ubuntu E2E leg, and deduplicates release/Pages pruning', () => {
+  const promoteYml = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', '.github', 'workflows', 'promote-release.yml'),
+    'utf8',
+  );
+  const appleGated = releaseWorkflowJob('promote-release.yml', 'promote_apple');
+  const appleParallel = releaseWorkflowJob('promote-release.yml', 'promote_apple_independent');
+  assert.match(appleGated, /inputs\.rollout_environment == 'production' \|\| inputs\.ios_store_action == 'app-store' \|\| inputs\.macos_store_action == 'app-store'/);
+  assert.match(appleParallel, /inputs\.rollout_environment != 'production' && inputs\.ios_store_action != 'app-store' && inputs\.macos_store_action != 'app-store'/);
+
+  const verifyJob = releaseWorkflowJob('promote-release.yml', 'verify_agent_install');
+  assert.match(verifyJob, /runner:\s*\[windows-2025,\s*xcode-27\]/);
+  assert.ok(!verifyJob.includes('ubuntu-24.04'), 'verify_agent_install must not duplicate the inline Ubuntu leg already run in promote');
+
+  const pruneStep = releaseWorkflowStep(
+    releaseWorkflowJob('promote-release.yml', 'promote'),
+    'Prune Superseded GitHub Releases & Staging Candidates',
+  );
+  assert.match(pruneStep, /!inputs\.publish_github_release && steps\.rollout_environment\.outputs\.environment == 'production'/);
+  assert.ok(!promoteYml.includes('--prune-pages'), 'promote-release.yml must not run duplicate --prune-pages before PROMOTE_PRUNE_SCRIPT');
+});
+
+test('ipaHasShebangFlutterAssetTxt skips ditto on clean IPAs and detects deflated shebangs without unpacking', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-ipa-inspect-'));
+  try {
+    const cleanIpa = path.join(tempDir, 'clean.ipa');
+    fs.writeFileSync(
+      cleanIpa,
+      createZipBuffer({
+        'Payload/Runner.app/Info.plist': 'plist-data',
+        'Payload/Runner.app/Frameworks/App.framework/flutter_assets/assets/notes.txt': 'plain text asset\n',
+      }),
+    );
+    assert.equal(ipaHasShebangFlutterAssetTxt(cleanIpa), false);
+
+    // Build a real deflated ZIP containing a shebang in flutter_assets/*.txt.
+    const makeDeflatedZip = (name, plainText) => {
+      const nameBuf = Buffer.from(name, 'utf8');
+      const plainBuf = Buffer.from(plainText, 'utf8');
+      const compBuf = zlib.deflateRawSync(plainBuf);
+      const localHdr = Buffer.alloc(30);
+      localHdr.writeUInt32LE(0x04034b50, 0);
+      localHdr.writeUInt16LE(20, 4);
+      localHdr.writeUInt16LE(8, 8); // deflate
+      localHdr.writeUInt32LE(compBuf.length, 18);
+      localHdr.writeUInt32LE(plainBuf.length, 22);
+      localHdr.writeUInt16LE(nameBuf.length, 26);
+
+      const cdOffset = localHdr.length + nameBuf.length + compBuf.length;
+      const cdHdr = Buffer.alloc(46);
+      cdHdr.writeUInt32LE(0x02014b50, 0);
+      cdHdr.writeUInt16LE(20, 4);
+      cdHdr.writeUInt16LE(20, 6);
+      cdHdr.writeUInt16LE(8, 10); // deflate
+      cdHdr.writeUInt32LE(compBuf.length, 20);
+      cdHdr.writeUInt32LE(plainBuf.length, 24);
+      cdHdr.writeUInt16LE(nameBuf.length, 28);
+      cdHdr.writeUInt32LE(0, 42);
+
+      const cdSize = cdHdr.length + nameBuf.length;
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(cdSize, 12);
+      eocd.writeUInt32LE(cdOffset, 16);
+      return Buffer.concat([localHdr, nameBuf, compBuf, cdHdr, nameBuf, eocd]);
+    };
+
+    const deflatedCleanIpa = path.join(tempDir, 'deflated-clean.ipa');
+    fs.writeFileSync(
+      deflatedCleanIpa,
+      makeDeflatedZip('Payload/Runner.app/flutter_assets/readme.txt', 'hello world\n'),
+    );
+    assert.equal(ipaHasShebangFlutterAssetTxt(deflatedCleanIpa), false);
+
+    const deflatedSuspectIpa = path.join(tempDir, 'deflated-suspect.ipa');
+    fs.writeFileSync(
+      deflatedSuspectIpa,
+      makeDeflatedZip('Payload/Runner.app/flutter_assets/helper.txt', '#!/bin/bash\necho hi\n'),
+    );
+    assert.equal(ipaHasShebangFlutterAssetTxt(deflatedSuspectIpa), true);
+
+    const malformedIpa = path.join(tempDir, 'malformed.ipa');
+    fs.writeFileSync(malformedIpa, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]));
+    assert.equal(ipaHasShebangFlutterAssetTxt(malformedIpa), true);
+
+    // Verify promoteIosToAppStoreConnect does NOT invoke ditto on a clean IPA.
+    const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const appleSigningConfigJson = JSON.stringify({
+      APP_STORE_CONNECT_KEY_ID: 'KEY1234567',
+      APP_STORE_CONNECT_ISSUER_ID: '11111111-2222-3333-4444-555555555555',
+      APP_STORE_CONNECT_API_KEY_BASE64: Buffer.from(
+        privateKey.export({ type: 'pkcs8', format: 'pem' }),
+        'utf8',
+      ).toString('base64'),
+    });
+    const commands = [];
+    const res = await promoteIosToAppStoreConnect({
+      version: '0.1.9',
+      buildNumber: '90',
+      action: 'testflight',
+      ipaPath: cleanIpa,
+      iosSigningConfigJson: appleSigningConfigJson,
+      execFileImpl: (cmd, args) => {
+        commands.push({ cmd, args });
+      },
+    });
+    assert.equal(res.status, 'uploaded-to-testflight');
+    assert.equal(
+      commands.filter((c) => c.cmd === 'ditto').length,
+      0,
+      'clean IPA must skip full ditto unpack completely',
+    );
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('promoteAndroidToPlayStore retries with a fresh edit when an edit expires mid-promotion', async () => {
+  assert.equal(isExpiredPlayEditError(new Error('Play API POST /edits/123:commit failed: Edit has expired')), true);
+  assert.equal(isExpiredPlayEditError(new Error('HTTP 403 Forbidden')), false);
+
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const serviceAccountJson = JSON.stringify({
+    type: 'service_account',
+    client_email: 'play-publisher@example-project.iam.gserviceaccount.test',
+    private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    token_uri: 'https://oauth2.googleapis.com/token',
+  });
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-play-retry-'));
+  try {
+    const aabPath = path.join(tempDir, 'app.aab');
+    const aabBytes = Buffer.from('real-aab-payload-bytes');
+    const aabSha = crypto.createHash('sha256').update(aabBytes).digest('hex');
+    fs.writeFileSync(aabPath, aabBytes);
+
+    let editCounter = 0;
+    const deletedEdits = [];
+    const committedEdits = [];
+    const result = await promoteAndroidToPlayStore({
+      version: '0.1.9',
+      buildNumber: '91',
+      track: 'internal',
+      aabPath,
+      serviceAccountJson,
+      packageName: 'com.leapterm.app',
+      storeListings: TEST_STORE_LISTINGS,
+      fetchImpl: async (url, opts = {}) => {
+        const u = String(url);
+        const method = opts.method || 'GET';
+        if (u === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'tok-play' }), { status: 200 });
+        }
+        if (u.endsWith('/edits') && method === 'POST') {
+          editCounter += 1;
+          return new Response(JSON.stringify({ id: `edit-${editCounter}` }), { status: 200 });
+        }
+        if (u.includes('/edits/edit-1') && method === 'DELETE') {
+          deletedEdits.push('edit-1');
+          return new Response(null, { status: 204 });
+        }
+        if (u.includes('/edits/edit-1/bundles') && method === 'GET') {
+          return new Response(JSON.stringify({ bundles: [] }), { status: 200 });
+        }
+        if (u.includes('/edits/edit-1/bundles?uploadType=media') && method === 'POST') {
+          return new Response(
+            JSON.stringify({ error: { message: 'This edit has expired.' } }),
+            { status: 400 },
+          );
+        }
+        if (u.includes('/edits/edit-2/bundles') && method === 'GET') {
+          return new Response(JSON.stringify({ bundles: [] }), { status: 200 });
+        }
+        if (u.includes('/edits/edit-2/bundles?uploadType=media') && method === 'POST') {
+          return new Response(
+            JSON.stringify({ versionCode: 91, sha256: aabSha }),
+            { status: 200 },
+          );
+        }
+        if (
+          u.includes('/edits/edit-2/listings/') ||
+          u.includes('/edits/edit-2/tracks/') ||
+          u.includes('/edits/edit-2:validate')
+        ) {
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        if (u.includes('/edits/edit-2:commit') && method === 'POST') {
+          committedEdits.push('edit-2');
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        throw new Error(`Unexpected Play API call: ${method} ${u}`);
+      },
+    });
+    assert.equal(result.status, 'committed');
+    assert.equal(editCounter, 2);
+    assert.deepEqual(deletedEdits, ['edit-1']);
+    assert.deepEqual(committedEdits, ['edit-2']);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('publish-agent-repo.mjs enforces Phase 1->2->3->4 barriers while uploading concurrently within phases', async () => {
+  const pub = await import('./publish-agent-repo.mjs');
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-r2-barriers-'));
+  const events = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const server = http.createServer((req, res) => {
+    const key = decodeURIComponent(req.url.split('/objects/')[1] || '');
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    events.push({ type: 'start', key });
+    req.on('data', () => {});
+    req.on('end', () => {
+      // Stagger Phase 2 blob responses so any barrier violation shows up immediately.
+      const delay = key.includes('pool/') || key.includes('releases/') ? 25 : 5;
+      setTimeout(() => {
+        inFlight -= 1;
+        events.push({ type: 'end', key });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"success":true}');
+      }, delay);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const dummyFile = path.join(workRoot, 'payload.bin');
+    fs.writeFileSync(dummyFile, 'payload-bytes');
+    const plan = [
+      { phase: 1, filePath: dummyFile, key: 'leap-agent/linux/gpg', contentType: 'application/pgp-keys', cacheControl: 'public' },
+      { phase: 1, filePath: dummyFile, key: 'leap-agent/gpg.key', contentType: 'application/pgp-keys', cacheControl: 'public' },
+      { phase: 2, filePath: dummyFile, key: 'leap-agent/apt/pool/main/a.deb', contentType: 'application/octet-stream', cacheControl: 'immutable' },
+      { phase: 2, filePath: dummyFile, key: 'leap-agent/apt/pool/main/b.deb', contentType: 'application/octet-stream', cacheControl: 'immutable' },
+      { phase: 2, filePath: dummyFile, key: 'leap-agent/releases/v0.1.9/a.tar.gz', contentType: 'application/gzip', cacheControl: 'immutable' },
+      { phase: 3, filePath: dummyFile, key: 'leap-agent/apt/dists/stable/main/binary-amd64/Packages', contentType: 'text/plain', cacheControl: 'no-cache' },
+      { phase: 3, filePath: dummyFile, key: 'leap-agent/apt/dists/stable/main/binary-arm64/Packages', contentType: 'text/plain', cacheControl: 'no-cache' },
+      { phase: 4, filePath: dummyFile, key: 'leap-agent/apt/dists/stable/InRelease', contentType: 'application/pgp-signature', cacheControl: 'no-cache' },
+      { phase: 4, filePath: dummyFile, key: 'leap-agent/release.json', contentType: 'application/json', cacheControl: 'no-cache' },
+    ];
+    const writer = pub.resolveR2PublishBackend({
+      CLOUDFLARE_API_TOKEN: 'cf-tok',
+      CLOUDFLARE_ACCOUNT_ID: 'cf-acct',
+      CLOUDFLARE_API_BASE: `http://127.0.0.1:${port}`,
+      R2_BUCKET: 'leapterm-release',
+    });
+    await pub.deliverSignedPlan({
+      plan,
+      version: '0.1.9',
+      arches: ['amd64', 'arm64'],
+      runId: '999',
+      publicArmor: '-----BEGIN PGP PUBLIC KEY BLOCK-----\n',
+      stageBackend: null,
+      publishBackend: writer,
+      workDir: workRoot,
+      cleanupReleases: [],
+      verifyLive: false,
+    });
+
+    assert.ok(maxInFlight >= 2, `expected concurrent within-phase R2 uploads, observed maxInFlight=${maxInFlight}`);
+    const phaseOf = new Map(plan.map((p) => [p.key, p.phase]));
+    const lastEndByPhase = new Map();
+    const firstStartByPhase = new Map();
+    events.forEach((ev, idx) => {
+      const ph = phaseOf.get(ev.key);
+      if (ev.type === 'start' && !firstStartByPhase.has(ph)) {
+        firstStartByPhase.set(ph, idx);
+      }
+      if (ev.type === 'end') {
+        lastEndByPhase.set(ph, idx);
+      }
+    });
+    for (const ph of [1, 2, 3]) {
+      assert.ok(
+        lastEndByPhase.get(ph) < firstStartByPhase.get(ph + 1),
+        `Phase ${ph} must completely finish before Phase ${ph + 1} starts (end=${lastEndByPhase.get(ph)}, nextStart=${firstStartByPhase.get(ph + 1)})`,
+      );
+    }
+  } finally {
+    server.close();
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
 });

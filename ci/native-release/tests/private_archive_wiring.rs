@@ -161,13 +161,21 @@ fn public_writer_requires_ordered_native_archive_and_independent_readback_output
     assert_eq!(automatic["if"], "${{ inputs.auto_promote }}");
     let script = automatic["run"].as_str().unwrap();
     assert!(script.contains("promote-release.yml"));
-    assert!(script.contains("-f publish_github_release=false"));
-    assert!(script.contains("-f publish_github_release=true"));
+    assert_eq!(
+        script
+            .matches("gh workflow run promote-release.yml")
+            .count(),
+        1,
+        "publish must dispatch promote-release.yml once instead of twice"
+    );
+    assert!(script.contains("-f publish_github_release=\"${PUBLISH_PUBLIC_RELEASE}\""));
+    assert!(script.contains("-f deploy_docs=\"${DEPLOY_DOCS}\""));
     assert!(script.contains("-f rollout_environment=none"));
-    assert!(script.contains("IOS_ACTION=\"internal\""));
-    assert!(script.contains("MACOS_ACTION=\"none\""));
+    assert!(script.contains("-f ios_store_action=none"));
+    assert!(script.contains("-f macos_store_action=none"));
     assert!(script.contains("ANDROID_ACTION=\"internal\""));
-    assert!(script.contains("-f ios_store_action=\"${IOS_ACTION}\""));
-    assert!(script.contains("-f macos_store_action=\"${MACOS_ACTION}\""));
     assert!(script.contains("-f android_store_action=\"${ANDROID_ACTION}\""));
+
+    let partial = &workflow["jobs"]["promote_ios_partial"];
+    assert_eq!(partial["needs"], json!(["resolve", "ios_track"]));
 }

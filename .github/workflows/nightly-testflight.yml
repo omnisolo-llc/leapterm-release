@@ -115,27 +115,99 @@ jobs:
         run: node ci/nightly-testflight-dispatch.mjs --preflight
 
   source_ci_gate:
-    name: Pre-release CI (${{ matrix.stage }})
+    name: Pre-release CI (${{ matrix.label }})
     needs: [policy, resolve_nightly]
     if: ${{ !cancelled() && needs.policy.result == 'success' && needs.resolve_nightly.result == 'success' && needs.resolve_nightly.outputs.skip_duplicate != 'true' && needs.resolve_nightly.outputs.already_verified != 'true' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
-      max-parallel: 13
+      max-parallel: 17
       matrix:
-        stage:
-          - source
-          - security
-          - rust
-          - flutter-vm
-          - flutter-browser
-          - account
-          - vault
-          - worker
-          - web
-          - mcp
-          - relay
-          - packaging
-          - agent-lifecycle
+        include:
+          - stage: source
+            shard_index: 0
+            shard_count: 1
+            label: source
+            scope: nightly-ci-source
+          - stage: security
+            shard_index: 0
+            shard_count: 1
+            label: security
+            scope: nightly-ci-security
+          - stage: rust
+            shard_index: 0
+            shard_count: 2
+            label: rust (1/2)
+            scope: nightly-ci-rust-1-of-2
+          - stage: rust
+            shard_index: 1
+            shard_count: 2
+            label: rust (2/2)
+            scope: nightly-ci-rust-2-of-2
+          - stage: flutter-vm
+            shard_index: 0
+            shard_count: 3
+            label: flutter-vm (1/3)
+            scope: nightly-ci-flutter-vm-1-of-3
+          - stage: flutter-vm
+            shard_index: 1
+            shard_count: 3
+            label: flutter-vm (2/3)
+            scope: nightly-ci-flutter-vm-2-of-3
+          - stage: flutter-vm
+            shard_index: 2
+            shard_count: 3
+            label: flutter-vm (3/3)
+            scope: nightly-ci-flutter-vm-3-of-3
+          - stage: flutter-browser
+            shard_index: 0
+            shard_count: 1
+            label: flutter-browser
+            scope: nightly-ci-flutter-browser
+          - stage: account
+            shard_index: 0
+            shard_count: 1
+            label: account
+            scope: nightly-ci-account
+          - stage: vault
+            shard_index: 0
+            shard_count: 1
+            label: vault
+            scope: nightly-ci-vault
+          - stage: worker
+            shard_index: 0
+            shard_count: 1
+            label: worker
+            scope: nightly-ci-worker
+          - stage: web
+            shard_index: 0
+            shard_count: 2
+            label: web (1/2)
+            scope: nightly-ci-web-1-of-2
+          - stage: web
+            shard_index: 1
+            shard_count: 2
+            label: web (2/2)
+            scope: nightly-ci-web-2-of-2
+          - stage: mcp
+            shard_index: 0
+            shard_count: 1
+            label: mcp
+            scope: nightly-ci-mcp
+          - stage: relay
+            shard_index: 0
+            shard_count: 1
+            label: relay
+            scope: nightly-ci-relay
+          - stage: packaging
+            shard_index: 0
+            shard_count: 1
+            label: packaging
+            scope: nightly-ci-packaging
+          - stage: agent-lifecycle
+            shard_index: 0
+            shard_count: 1
+            label: agent-lifecycle
+            scope: nightly-ci-agent-lifecycle
     runs-on: ubuntu-24.04
     environment: downloads
     permissions:
@@ -153,12 +225,30 @@ jobs:
           node-version: '24.21.0'
           package-manager-cache: false
 
+      - name: Restore public Flutter SDK cache
+        if: ${{ matrix.stage != 'security' && matrix.stage != 'packaging' && !(matrix.stage == 'rust' && matrix.shard_index == 1) }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+
+      - name: Restore public Playwright Chromium cache
+        if: ${{ matrix.stage == 'flutter-browser' || matrix.stage == 'account' || matrix.stage == 'vault' || matrix.stage == 'web' || matrix.stage == 'mcp' || matrix.stage == 'agent-lifecycle' || matrix.stage == 'relay' || matrix.stage == 'flutter-vm' || (matrix.stage == 'rust' && matrix.shard_index == 0) }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/public-toolchain-cache/playwright-chromium
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-playwright-chromium-1.62.1
+
       - name: Run zero-leak pre-release CI stage
         env:
           PRE_RELEASE_CI_STAGE: ${{ matrix.stage }}
+          PRE_RELEASE_CI_SHARD_INDEX: ${{ matrix.shard_index }}
+          PRE_RELEASE_CI_SHARD_COUNT: ${{ matrix.shard_count }}
           RESOLVED_SOURCE_SHA: ${{ needs.resolve_nightly.outputs.source_sha }}
           SOURCE_CI_CATALOG_SHA256: ${{ needs.resolve_nightly.outputs.catalog_sha256 }}
           LEAP_E2E_AGENT_PREDECESSOR_COMMIT: ${{ matrix.stage == 'agent-lifecycle' && needs.resolve_nightly.outputs.predecessor_sha || '' }}
+          LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ matrix.stage != 'security' && matrix.stage != 'packaging' && !(matrix.stage == 'rust' && matrix.shard_index == 1) && format('{0}/public-toolchain-cache/flutter-sdk', runner.temp) || '' }}
+          LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR: ${{ (matrix.stage == 'flutter-browser' || matrix.stage == 'account' || matrix.stage == 'vault' || matrix.stage == 'web' || matrix.stage == 'mcp' || matrix.stage == 'agent-lifecycle' || matrix.stage == 'relay' || matrix.stage == 'flutter-vm' || (matrix.stage == 'rust' && matrix.shard_index == 0)) && format('{0}/public-toolchain-cache/playwright-chromium', runner.temp) || '' }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
@@ -172,7 +262,7 @@ jobs:
         if: ${{ failure() }}
         env:
           RESOLVED_SOURCE_SHA: ${{ needs.resolve_nightly.outputs.source_sha }}
-          RELEASE_ARTIFACT_SCOPE: nightly-ci-${{ matrix.stage }}
+          RELEASE_ARTIFACT_SCOPE: ${{ matrix.scope }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}

@@ -218,20 +218,23 @@ if [[ -f leapterm-release/payload ]]; then /usr/bin/git -C leapterm-release remo
 fn actual_ci_dispatch_uses_distinct_request_and_cleans_privileged_environment() {
     use leap_release_launcher::{ci_request::SourceCiRequest, launch::build_and_dispatch_ci};
     let fixture = Fixture::new();
-    let cli = r#"fn main() {
-        use std::{env,fs,path::Path};
+    let expected_jobs = leap_release_launcher::ci_request::ci_cargo_build_jobs();
+    let cli = format!(
+        r#"fn main() {{
+        use std::{{env,fs,path::Path}};
         let args:Vec<_>=env::args().skip(1).collect();
         assert_eq!(args.len(),7);assert_eq!(args[0],"ci");assert_eq!(args[1],"--root");assert_eq!(args[3],"--work-dir");assert_eq!(args[5],"--request");
         let value=fs::read_to_string(&args[6]).unwrap();assert_eq!(value,env::var("SOURCE_CI_REQUEST").unwrap());
         assert!(!value.contains("version") && !value.contains("ios_action"));
-        assert_eq!(env::var("CARGO_BUILD_JOBS").unwrap(),"2");
-        for key in ["GH_TOKEN","GITHUB_TOKEN","PRIVATE_RELEASE_TOKEN","SOURCE_DEPLOY_KEY","SOURCE_METADATA_READ_TOKEN","SOURCE_SUBMODULE_TOKEN","SOURCE_SUBMODULE_DEPLOY_KEY_BASE64","SOURCE_ENTRYPOINT","GITHUB_OUTPUT","GITHUB_ENV","SIGNING_CONFIG","STORAGE_CONFIG","RELEASE_REQUEST","RUSTFLAGS","NODE_OPTIONS"] {assert!(env::var_os(key).is_none(),"{key}");}
+        assert_eq!(env::var("CARGO_BUILD_JOBS").unwrap(),"{expected_jobs}");
+        for key in ["GH_TOKEN","GITHUB_TOKEN","PRIVATE_RELEASE_TOKEN","SOURCE_DEPLOY_KEY","SOURCE_METADATA_READ_TOKEN","SOURCE_SUBMODULE_TOKEN","SOURCE_SUBMODULE_DEPLOY_KEY_BASE64","SOURCE_ENTRYPOINT","GITHUB_OUTPUT","GITHUB_ENV","SIGNING_CONFIG","STORAGE_CONFIG","RELEASE_REQUEST","RUSTFLAGS","NODE_OPTIONS"] {{assert!(env::var_os(key).is_none(),"{{key}}");}}
         fs::write(Path::new(&args[4]).join("synthetic-ci-observation"),value).unwrap();
         let outputs=Path::new(&args[4]).join("outputs");fs::create_dir(&outputs).unwrap();
-        fs::write(outputs.join(format!("ci-private-synthetic-{}",env::var("RELEASE_SOURCE_SHA").unwrap())),b"private synthetic fixture bytes").unwrap();
+        fs::write(outputs.join(format!("ci-private-synthetic-{{}}",env::var("RELEASE_SOURCE_SHA").unwrap())),b"private synthetic fixture bytes").unwrap();
         println!("private synthetic CI output");
-    }"#;
-    fs::write(fixture.source.join("tools/release-cli/src/main.rs"), cli).unwrap();
+    }}"#
+    );
+    fs::write(fixture.source.join("tools/release-cli/src/main.rs"), &cli).unwrap();
     git(&fixture.source, &["add", "tools/release-cli/src/main.rs"]);
     git(
         &fixture.source,
@@ -430,6 +433,303 @@ fn actual_locked_native_agent_dispatch_hands_off_all_six_platform_identities() {
             fs::read_to_string(root.join("bootstrap.log"))
                 .unwrap()
                 .contains("private synthetic compiler")
+        );
+    }
+}
+
+#[test]
+fn verified_pre_release_ci_sets_env_only_for_full_release_and_strips_request_field() {
+    let sha = "a".repeat(40);
+    let full = leap_release_launcher::input::Request::parse(
+        &json!({
+            "build_only": false,
+            "source_sha": sha,
+            "version": "1.2.3",
+            "build_number": "42",
+            "ios_action": "upload",
+            "verified_pre_release_ci": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(full.verified_pre_release_ci);
+    let normalized = full.normalized().unwrap();
+    assert!(
+        !normalized.contains("verified_pre_release_ci"),
+        "normalized RELEASE_REQUEST must omit verified_pre_release_ci for downstream strict parser"
+    );
+
+    // Must fail closed on build_only or missing source_sha.
+    assert!(
+        leap_release_launcher::input::Request::parse(
+            &json!({
+                "build_only": true,
+                "source_sha": sha,
+                "version": "1.2.3",
+                "build_number": "42",
+                "ios_action": "skip",
+                "verified_pre_release_ci": true
+            })
+            .to_string()
+        )
+        .is_err()
+    );
+    assert!(
+        leap_release_launcher::input::Request::parse(
+            &json!({
+                "build_only": false,
+                "source_sha": "",
+                "version": "1.2.3",
+                "build_number": "42",
+                "ios_action": "upload",
+                "verified_pre_release_ci": true
+            })
+            .to_string()
+        )
+        .is_err()
+    );
+
+    // End-to-end dispatch check: LEAP_VERIFIED_PRE_RELEASE_CI=1 reaches the child ONLY when requested.
+    let fixture = Fixture::new();
+    let cli = r#"fn main() {
+        use std::{env,fs,path::Path};
+        let args:Vec<_>=env::args().skip(1).collect();
+        let req = env::var("RELEASE_REQUEST").unwrap();
+        assert!(!req.contains("verified_pre_release_ci"));
+        let val = env::var("LEAP_VERIFIED_PRE_RELEASE_CI").unwrap_or_default();
+        fs::write(Path::new(&args[4]).join("verified-flag"), val).unwrap();
+    }"#;
+    fs::write(fixture.source.join("tools/release-cli/src/main.rs"), cli).unwrap();
+    git(&fixture.source, &["add", "tools/release-cli/src/main.rs"]);
+    git(&fixture.source, &["commit", "-qm", "verified ci env check"]);
+    let head = git(&fixture.source, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.source,
+        &[
+            "config",
+            "submodule.leapterm-release.url",
+            leap_release_launcher::source::PUBLIC_URL,
+        ],
+    );
+    git(
+        &fixture.source.join("leapterm-release"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            leap_release_launcher::source::PUBLIC_URL,
+        ],
+    );
+    let mut env = fixture.env.clone();
+    env.insert("RELEASE_TARGET".into(), "linux".into());
+    env.insert("RESOLVED_SOURCE_SHA".into(), head.clone());
+    env.insert("LEAP_VERIFIED_PRE_RELEASE_CI".into(), "1".into());
+    let unverified_req = leap_release_launcher::input::Request::parse(
+        &json!({"build_only":false,"source_sha":head,"version":"1.2.3","build_number":"42","ios_action":"upload","verified_pre_release_ci":false}).to_string(),
+    )
+    .unwrap();
+    let root1 = tempfile::tempdir_in(&fixture.runner).unwrap();
+    fs::write(root1.path().join("task.log"), b"").unwrap();
+    let mut log1 = fs::File::create(root1.path().join("bootstrap.log")).unwrap();
+    leap_release_launcher::launch::build_and_dispatch(
+        &fixture.source,
+        root1.path(),
+        &env,
+        &unverified_req,
+        "verify-build",
+        &mut log1,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root1.path().join("release-work/verified-flag")).unwrap(),
+        "",
+        "ambient LEAP_VERIFIED_PRE_RELEASE_CI must be scrubbed when request.verified_pre_release_ci is false"
+    );
+
+    let verified_req = leap_release_launcher::input::Request::parse(
+        &json!({"build_only":false,"source_sha":head,"version":"1.2.3","build_number":"42","ios_action":"upload","verified_pre_release_ci":true}).to_string(),
+    )
+    .unwrap();
+    let root2 = tempfile::tempdir_in(&fixture.runner).unwrap();
+    fs::write(root2.path().join("task.log"), b"").unwrap();
+    let mut log2 = fs::File::create(root2.path().join("bootstrap.log")).unwrap();
+    leap_release_launcher::launch::build_and_dispatch(
+        &fixture.source,
+        root2.path(),
+        &env,
+        &verified_req,
+        "verify-build",
+        &mut log2,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root2.path().join("release-work/verified-flag")).unwrap(),
+        "1"
+    );
+}
+
+#[test]
+fn shallow_fetch_handles_tip_and_falls_back_for_older_ancestor_commit() {
+    let fixture = Fixture::new();
+    let ancestor = fixture.sha.clone();
+    fs::write(fixture.source.join("newer.txt"), "second commit").unwrap();
+    git(&fixture.source, &["add", "newer.txt"]);
+    git(&fixture.source, &["commit", "-qm", "second commit on main"]);
+    // Requesting the older ancestor commit must succeed via automatic unshallow fallback.
+    let mut env = fixture.env.clone();
+    env.insert("RELEASE_TARGET".into(), "resolve".into());
+    env.insert(
+        "RELEASE_REQUEST".into(),
+        json!({"build_only":true,"source_sha":ancestor,"builder_sha":env["GITHUB_SHA"],"version":"1.2.3","build_number":"42","ios_action":"skip"}).to_string(),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_leap-release-launcher"))
+        .arg("resolve")
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ancestor resolve failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // And requesting the older ancestor commit in a build command (which starts with --depth=1) must also succeed!
+    env.insert("RELEASE_TARGET".into(), "linux".into());
+    env.insert("RESOLVED_SOURCE_SHA".into(), ancestor.clone());
+    let out2 = Command::new(env!("CARGO_BIN_EXE_leap-release-launcher"))
+        .arg("run")
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "shallow fetch with ancestor fallback failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+}
+
+#[test]
+fn public_toolchain_cache_env_forwards_only_canonical_non_symlink_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner_canon = temp.path().canonicalize().unwrap();
+    let runner_str = temp.path().to_string_lossy().into_owned();
+    let cache_root = runner_canon.join("public-toolchain-cache");
+    let flutter_dir = cache_root.join("flutter-sdk");
+    let ndk_dir = cache_root.join("android-ndk");
+    fs::create_dir_all(&flutter_dir).unwrap();
+    fs::create_dir_all(&ndk_dir).unwrap();
+
+    // Valid existing dirs (`flutter-sdk`, `android-ndk`) + valid missing leaf before cache save (`playwright-chromium`).
+    let playwright_missing = runner_canon
+        .join("public-toolchain-cache")
+        .join("playwright-chromium");
+    let mut parent = leap_release_launcher::Environment::from([
+        ("PATH".into(), "/usr/bin".into()),
+        ("RUNNER_TEMP".into(), runner_str.clone()),
+        (
+            "LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR".into(),
+            format!("{runner_str}/public-toolchain-cache/flutter-sdk"),
+        ),
+        (
+            "LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR".into(),
+            ndk_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR".into(),
+            playwright_missing.to_string_lossy().into_owned(),
+        ),
+        // Private compiler / FreeRDP / launcher caches must stay stripped.
+        ("LEAP_LAUNCHER_CACHE_DIR".into(), "/tmp/launcher".into()),
+        ("LEAP_LINUX_FREERDP_CACHE_DIR".into(), "/tmp/freerdp".into()),
+        ("PUB_CACHE_DIR".into(), "/tmp/pub".into()),
+        ("SCCACHE_DIR".into(), "/tmp/sccache".into()),
+        ("RUSTC_WRAPPER".into(), "sccache".into()),
+    ]);
+    let ci_req = leap_release_launcher::ci_request::SourceCiRequest {
+        identity: leap_release_launcher::ci_request::PipelineIdentity {
+            source_repository: "example-org/private-source".into(),
+            source_sha: "a".repeat(40),
+            builder_repository: leap_release_launcher::ci_request::BUILDER_REPOSITORY.into(),
+            builder_sha: "b".repeat(40),
+            run_id: "123".into(),
+            attempt: "1".into(),
+        },
+        source_ref: "refs/heads/main".into(),
+        stage: "web".into(),
+        shard_index: 0,
+        shard_count: 2,
+    };
+
+    for child in [
+        leap_release_launcher::launch::task_environment(&parent),
+        leap_release_launcher::publication_candidates::verification_environment(&parent),
+        leap_release_launcher::ci_request::ci_child_environment(&parent, &ci_req).unwrap(),
+    ] {
+        assert_eq!(
+            child.get("LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR"),
+            Some(&flutter_dir.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            child.get("LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR"),
+            Some(&ndk_dir.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            child.get("LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR"),
+            Some(&playwright_missing.to_string_lossy().into_owned())
+        );
+        for stripped in [
+            "LEAP_LAUNCHER_CACHE_DIR",
+            "LEAP_LINUX_FREERDP_CACHE_DIR",
+            "PUB_CACHE_DIR",
+            "SCCACHE_DIR",
+            "RUSTC_WRAPPER",
+        ] {
+            assert!(!child.contains_key(stripped), "{stripped} must be stripped");
+        }
+    }
+
+    // Outside RUNNER_TEMP, parent traversal, mismatched leaf, or regular file at leaf must be stripped.
+    let outside = tempfile::tempdir().unwrap();
+    let bad_file = cache_root.join("playwright-chromium");
+    fs::write(&bad_file, b"not a directory").unwrap();
+    parent.insert(
+        "LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR".into(),
+        outside
+            .path()
+            .join("public-toolchain-cache/flutter-sdk")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    parent.insert(
+        "LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR".into(),
+        format!("{runner_str}/public-toolchain-cache/../public-toolchain-cache/android-ndk"),
+    );
+    parent.insert(
+        "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR".into(),
+        bad_file.to_string_lossy().into_owned(),
+    );
+    for child in [
+        leap_release_launcher::launch::task_environment(&parent),
+        leap_release_launcher::publication_candidates::verification_environment(&parent),
+        leap_release_launcher::ci_request::ci_child_environment(&parent, &ci_req).unwrap(),
+    ] {
+        assert!(!child.contains_key("LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR"));
+        assert!(!child.contains_key("LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR"));
+        assert!(!child.contains_key("LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR"));
+    }
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&bad_file).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &bad_file).unwrap();
+        parent.insert(
+            "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR".into(),
+            bad_file.to_string_lossy().into_owned(),
+        );
+        assert!(
+            !leap_release_launcher::publication_candidates::verification_environment(&parent)
+                .contains_key("LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR")
         );
     }
 }

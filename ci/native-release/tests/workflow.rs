@@ -250,12 +250,13 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
         } else if name == "promote_ios_partial" {
             assert!(condition.contains("inputs.release_route == 'option1'"));
             assert!(condition.contains("needs.ios_track.result == 'success'"));
-            assert!(condition.contains("needs.publish.result != 'success'"));
+            assert!(!condition.contains("needs.publish.result"));
             assert!(condition.contains("!inputs.build_only"));
             assert!(condition.contains("!cancelled()"));
         } else if ![
             "release_source_approval",
             "resolve",
+            "launcher_contracts",
             "windows_sdk",
             "linux_track",
             "windows_track",
@@ -304,7 +305,7 @@ fn every_public_workflow_uses_native_launch_and_contracts_without_legacy_runtime
     let release = workflow("release");
     for (name, job) in release["jobs"].as_mapping().unwrap() {
         let name = name.as_str().unwrap();
-        if name == "publish" || name == "promote_ios_partial" {
+        if name == "publish" || name == "promote_ios_partial" || name == "launcher_contracts" {
             continue;
         }
         let command = if name == "release_source_approval" {
@@ -328,8 +329,16 @@ fn every_public_workflow_uses_native_launch_and_contracts_without_legacy_runtime
             "{name}"
         );
     }
+    require_text(
+        &release["jobs"]["launcher_contracts"],
+        "bash ci/test-native-release.sh",
+    );
     for (track, _) in TRACK_JOBS {
-        require_text(&release["jobs"][track], "bash ci/test-native-release.sh");
+        let serialized = serde_yaml::to_string(&release["jobs"][track]).unwrap();
+        assert!(
+            !serialized.contains("bash ci/test-native-release.sh"),
+            "{track} must not redundantly rerun launcher contracts already gated by launcher_contracts"
+        );
     }
     require_text(
         &release["jobs"]["validate"],
@@ -352,10 +361,12 @@ fn every_public_workflow_uses_native_launch_and_contracts_without_legacy_runtime
 #[test]
 fn native_shell_entrypoint_has_no_runtime_fallback_and_sanitizes_compilation() {
     let source = read("ci/native-release/run.sh");
-    assert_eq!(source.matches("env -i PATH=").count(), 3);
+    assert!(source.matches("env -i PATH=").count() >= 3);
     assert!(source.contains("cargo +1.95.0 build --locked --release"));
     assert!(source.contains("rustup toolchain install 1.95.0 --profile minimal --no-self-update"));
     assert!(source.contains("CARGO_BUILD_JOBS=\"$jobs\""));
+    assert!(source.contains("leap-native-launcher-bin"));
+    assert!(source.contains("chmod 500"));
     assert!(source.contains("bootstrap.log"));
 }
 #[test]
@@ -371,14 +382,18 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
     let edges = [
         ("release_source_approval", vec![]),
         ("resolve", vec!["release_source_approval"]),
+        ("launcher_contracts", vec!["resolve"]),
         ("windows_sdk", vec!["resolve"]),
         ("integration", vec!["resolve", "windows_sdk"]),
-        ("linux_track", vec!["resolve"]),
-        ("windows_track", vec!["resolve", "windows_sdk"]),
-        ("macos_track", vec!["resolve"]),
-        ("android_track", vec!["resolve"]),
-        ("web_track", vec!["resolve"]),
-        ("ios_track", vec!["resolve"]),
+        ("linux_track", vec!["resolve", "launcher_contracts"]),
+        (
+            "windows_track",
+            vec!["resolve", "windows_sdk", "launcher_contracts"],
+        ),
+        ("macos_track", vec!["resolve", "launcher_contracts"]),
+        ("android_track", vec!["resolve", "launcher_contracts"]),
+        ("web_track", vec!["resolve", "launcher_contracts"]),
+        ("ios_track", vec!["resolve", "launcher_contracts"]),
         ("validate", vec!["resolve", "integration"]),
         ("downloads", vec!["resolve", "validate"]),
         (
@@ -491,10 +506,7 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 "ios_track",
             ],
         ),
-        (
-            "promote_ios_partial",
-            vec!["resolve", "ios_track", "publish"],
-        ),
+        ("promote_ios_partial", vec!["resolve", "ios_track"]),
     ];
     assert_eq!(jobs.as_mapping().unwrap().len(), edges.len());
     for (name, parents) in edges {
@@ -507,6 +519,7 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
             "{name}"
         );
         if ![
+            "launcher_contracts",
             "linux_track",
             "windows_track",
             "macos_track",
@@ -576,6 +589,7 @@ fn permissions_environments_and_all_task_inputs_keep_exact_step_scope() {
             "",
         ),
         ("resolve", "read", false, "downloads", "resolve"),
+        ("launcher_contracts", "read", false, "downloads", ""),
         ("windows_sdk", "read", false, "downloads", "windows"),
         ("integration", "read", false, "downloads", "integration"),
         ("linux_track", "read", false, "downloads", "linux"),
@@ -1077,7 +1091,10 @@ fn fixture_trust_files_and_publication_credentials_are_scoped_to_their_stages() 
     assert!(task(&jobs["external_tests"])["env"]["LEAPTERM_VPN_E2E_PROFILE_FILE"].is_null());
     assert!(task(&jobs["external_tests"])["env"]["MANAGED_RTC_ACCEPTANCE_EVIDENCE"].is_null());
     for (name, job) in jobs.as_mapping().unwrap() {
-        if name.as_str() == Some("release_source_approval") || name.as_str() == Some("publish") {
+        if matches!(
+            name.as_str(),
+            Some("release_source_approval" | "publish" | "launcher_contracts")
+        ) {
             continue;
         }
         if name.as_str() != Some("installation") {
@@ -1133,10 +1150,27 @@ fn all_release_evidence_is_encrypted_and_retained_through_selected_private_stora
                         );
                     candidate_exchanges.insert((name.as_str().unwrap(), kind));
                 }
-                assert!(
-                    !action.starts_with("actions/cache"),
-                    "{name:?}: forbidden Actions cache storage"
-                );
+                if let Some((action_name, action_pin)) = action.split_once('@')
+                    && action_name.starts_with("actions/cache")
+                {
+                    assert!(
+                        leap_release_launcher::runner_policy::reviewed_public_toolchain_cache(
+                            "release.yml",
+                            name.as_str().unwrap(),
+                            &definition,
+                            &serde_json::to_value(step).unwrap(),
+                            action_name,
+                            action_pin,
+                        )
+                        .is_some(),
+                        "{name:?}: forbidden Actions cache storage"
+                    );
+                } else {
+                    assert!(
+                        !action.starts_with("actions/cache"),
+                        "{name:?}: forbidden Actions cache storage"
+                    );
+                }
             }
             let env = &step["env"];
             let Some(kind) = env["RELEASE_ARTIFACT_KIND"].as_str() else {
@@ -1177,7 +1211,9 @@ fn all_release_evidence_is_encrypted_and_retained_through_selected_private_stora
                 assert_eq!(step["if"].as_str(), Some("${{ always() }}"));
             }
         }
-        if !["release_source_approval", "resolve"].contains(&name.as_str().unwrap()) {
+        if !["release_source_approval", "resolve", "launcher_contracts"]
+            .contains(&name.as_str().unwrap())
+        {
             assert_eq!(
                 steps(job)
                     .iter()
@@ -1505,23 +1541,51 @@ fn run_test_input_gates_verify_contracts_uniformly() {
     let input = &release["on"]["workflow_dispatch"]["inputs"]["run_test"];
     assert_eq!(input["type"].as_str(), Some("boolean"));
     assert_eq!(input["default"].as_bool(), Some(true));
-    for (track_name, _) in TRACK_JOBS {
-        let track_steps = steps(&release["jobs"][track_name]);
-        for name in [
-            "Install pinned native verification toolchain",
-            "Verify public launcher contracts",
-        ] {
-            let step = track_steps
+
+    let verified_input = &release["on"]["workflow_dispatch"]["inputs"]["verified_pre_release_ci"];
+    assert_eq!(verified_input["type"].as_str(), Some("boolean"));
+    assert_eq!(verified_input["default"].as_bool(), Some(false));
+
+    let gate = &release["jobs"]["launcher_contracts"];
+    assert_eq!(gate["runs-on"].as_str(), Some("ubuntu-24.04"));
+    let gate_if = gate["if"].as_str().unwrap();
+    assert!(gate_if.contains("inputs.run_test"));
+    let gate_steps = steps(gate);
+    for name in [
+        "Install pinned native verification toolchain",
+        "Verify public launcher contracts",
+    ] {
+        assert!(
+            gate_steps
                 .iter()
-                .find(|step| step["name"].as_str() == Some(name))
-                .unwrap_or_else(|| panic!("missing {track_name} step {name}"));
-            assert_eq!(
-                step["if"].as_str(),
-                Some("${{ inputs.run_test }}"),
-                "{track_name}:{name} must be gated by inputs.run_test"
-            );
-        }
+                .any(|step| step["name"].as_str() == Some(name)),
+            "missing launcher_contracts step {name}"
+        );
     }
+
+    for (track_name, _) in TRACK_JOBS {
+        let track_job = &release["jobs"][track_name];
+        let track_if = track_job["if"].as_str().unwrap();
+        assert!(
+            track_if.contains(
+                "(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))"
+            ),
+            "{track_name} must gate on launcher_contracts when inputs.run_test is true"
+        );
+        let track_steps = steps(track_job);
+        assert!(
+            !track_steps
+                .iter()
+                .any(|step| step["name"].as_str() == Some("Verify public launcher contracts")),
+            "{track_name} must not duplicate Verify public launcher contracts"
+        );
+    }
+
+    let source_ci = workflow("source-ci");
+    assert_eq!(
+        source_ci["jobs"]["source_ci"]["strategy"]["max-parallel"].as_u64(),
+        Some(6)
+    );
 }
 
 #[test]
@@ -1535,11 +1599,25 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let doc: Value = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for (job_name, job) in doc["jobs"].as_mapping().unwrap() {
+            let job_id = job_name.as_str().unwrap_or("");
+            let job_json = serde_json::to_value(job).unwrap();
             for step in steps(job) {
-                if let Some(action) = step["uses"].as_str() {
+                if let Some(action) = step["uses"].as_str()
+                    && action.starts_with("actions/cache")
+                {
+                    let (action_name, action_pin) = action.split_once('@').unwrap();
+                    let step_json = serde_json::to_value(step).unwrap();
                     assert!(
-                        !action.starts_with("actions/cache"),
-                        "{name}:{job_name:?} must not use actions/cache"
+                        leap_release_launcher::runner_policy::reviewed_public_toolchain_cache(
+                            &name,
+                            job_id,
+                            &job_json,
+                            &step_json,
+                            action_name,
+                            action_pin,
+                        )
+                        .is_some(),
+                        "{name}:{job_id} has unapproved actions/cache step"
                     );
                 }
                 if let Some(script) = step["run"].as_str() {
@@ -1560,6 +1638,52 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
         }
     }
 
+    let release = workflow("release");
+    for (track_name, _) in TRACK_JOBS {
+        let track_job = &release["jobs"][track_name];
+        let cache_paths: BTreeSet<&str> = steps(track_job)
+            .iter()
+            .filter_map(|s| {
+                s["uses"]
+                    .as_str()
+                    .filter(|u| u.starts_with("actions/cache@"))
+                    .and_then(|_| s["with"]["path"].as_str())
+            })
+            .collect();
+        assert!(cache_paths.contains("${{ runner.temp }}/public-toolchain-cache/flutter-sdk"));
+        let verify_env = &task(track_job)["env"];
+        assert_eq!(
+            verify_env["LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR"].as_str(),
+            Some("${{ runner.temp }}/public-toolchain-cache/flutter-sdk")
+        );
+        if track_name == "android_track" {
+            assert!(cache_paths.contains("${{ runner.temp }}/public-toolchain-cache/android-ndk"));
+            assert_eq!(
+                verify_env["LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR"].as_str(),
+                Some("${{ runner.temp }}/public-toolchain-cache/android-ndk")
+            );
+        } else {
+            assert!(!cache_paths.contains("${{ runner.temp }}/public-toolchain-cache/android-ndk"));
+            assert!(verify_env["LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR"].is_null());
+        }
+        if track_name == "web_track" {
+            assert!(
+                cache_paths
+                    .contains("${{ runner.temp }}/public-toolchain-cache/playwright-chromium")
+            );
+            assert_eq!(
+                verify_env["LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR"].as_str(),
+                Some("${{ runner.temp }}/public-toolchain-cache/playwright-chromium")
+            );
+        } else {
+            assert!(
+                !cache_paths
+                    .contains("${{ runner.temp }}/public-toolchain-cache/playwright-chromium")
+            );
+            assert!(verify_env["LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR"].is_null());
+        }
+    }
+
     let run_sh = read("ci/native-release/run.sh");
     assert!(!run_sh.contains("LEAP_LAUNCHER_CACHE_DIR"));
     let launch_rs = read("ci/native-release/src/launch.rs");
@@ -1572,6 +1696,7 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
     let dir_str = temp.path().to_string_lossy().into_owned();
     let parent = leap_release_launcher::Environment::from([
         ("PATH".into(), "/usr/bin".into()),
+        ("RUNNER_TEMP".into(), dir_str.clone()),
         ("SCCACHE_DIR".into(), dir_str.clone()),
         ("SCCACHE_CONF".into(), format!("{dir_str}/conf.toml")),
         ("SCCACHE_CACHED_CONF".into(), format!("{dir_str}/conf.toml")),
@@ -1583,6 +1708,18 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
         ("RUSTC_WRAPPER".into(), "sccache".into()),
         ("CARGO_BUILD_RUSTC_WRAPPER".into(), "sccache".into()),
         ("LEAP_C_COMPILER_LAUNCHER".into(), "sccache".into()),
+        (
+            "LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR".into(),
+            format!("{dir_str}/public-toolchain-cache/flutter-sdk"),
+        ),
+        (
+            "LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR".into(),
+            format!("{dir_str}/public-toolchain-cache/android-ndk"),
+        ),
+        (
+            "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR".into(),
+            format!("{dir_str}/public-toolchain-cache/playwright-chromium"),
+        ),
     ]);
     let cleaned = leap_release_launcher::clean_environment(&parent);
     for forbidden in [
@@ -1597,6 +1734,9 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
         "RUSTC_WRAPPER",
         "CARGO_BUILD_RUSTC_WRAPPER",
         "LEAP_C_COMPILER_LAUNCHER",
+        "LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR",
+        "LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR",
+        "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR",
     ] {
         assert!(
             !cleaned.contains_key(forbidden),

@@ -1059,3 +1059,139 @@ fn migration_inventory_fallback_walks_non_recursive_trees_without_exceeding_max_
     );
     assert!(fresh_source(&mut source, &request("rust"), &approval()).is_err());
 }
+
+#[test]
+fn sharded_17_cell_approval_and_report_require_complete_approved_partitions() {
+    use leap_release_launcher::ci_request::{approved_shard_count, job_name};
+
+    let mut requests = Vec::new();
+    let mut jobs = vec![json!({"name": "policy", "status": "completed", "conclusion": "success"})];
+    let mut stage_receipts = Vec::new();
+
+    for stage in CI_STAGES {
+        let count = approved_shard_count(stage);
+        for idx in 0..count {
+            let req = SourceCiRequest::parse(&json!({
+                "identity": identity(),
+                "source_ref": "refs/heads/main",
+                "stage": stage,
+                "shard_index": idx,
+                "shard_count": count,
+            }))
+            .unwrap();
+            let suite_id = format!("{stage}:gate:{idx:04}");
+            let cases = json!([format!("{suite_id}::case-{idx}")]);
+            let r = json!({
+                "schema": "leapterm.source-ci.stage.v1",
+                "request": req,
+                "catalog_sha256": "c".repeat(64),
+                "inputs": {"Cargo.toml": "d".repeat(64)},
+                "suites": [{
+                    "id": suite_id,
+                    "kind": "rust",
+                    "command_sha256": "e".repeat(64),
+                    "input_sha256": {"Cargo.toml": "d".repeat(64)},
+                    "case_ids": cases,
+                    "case_ids_sha256": sha(&cases),
+                    "expected": 1,
+                    "registered": 1,
+                    "executed": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "skipped": 0,
+                    "status": "passed",
+                }],
+                "case_ids_sha256": sha(&cases),
+                "expected": 1,
+                "registered": 1,
+                "executed": 1,
+                "passed": 1,
+                "failed": 0,
+                "skipped": 0,
+                "status": "passed",
+            });
+            requests.push(json!({
+                "stage": stage,
+                "shard_index": idx,
+                "shard_count": count,
+                "request_sha256": sha(&serde_json::to_value(&req).unwrap()),
+                "case_ids_sha256": r["case_ids_sha256"],
+            }));
+            jobs.push(json!({
+                "name": job_name(stage, idx, count),
+                "status": "completed",
+                "conclusion": "success",
+            }));
+            stage_receipts.push((req, r));
+        }
+    }
+    assert_eq!(requests.len(), 17);
+
+    let sharded_approval_val = json!({
+        "schema": "leapterm.source-ci.approval.v1",
+        "identity": identity(),
+        "source_ref": "refs/heads/main",
+        "base_sha": "a".repeat(40),
+        "catalog_sha256": "c".repeat(64),
+        "workflow_inventory_sha256": "d".repeat(64),
+        "not_before_epoch": 1000,
+        "expires_epoch": 2000,
+        "requests": requests,
+    });
+    let sharded_approval = Approval::parse_at(&sharded_approval_val, 1500).unwrap();
+
+    // Missing any shard must fail closed.
+    let mut incomplete = sharded_approval_val.clone();
+    incomplete["requests"].as_array_mut().unwrap().pop();
+    assert!(Approval::parse_at(&incomplete, 1500).is_err());
+
+    let approval_sha = sharded_approval.digest().unwrap();
+    let handoffs: Vec<Value> = stage_receipts
+        .iter()
+        .map(|(req, r)| {
+            let bytes = serde_json::to_vec(r).unwrap();
+            json!({
+                "schema": 1,
+                "purpose": "source-ci-stage-handoff",
+                "identity": identity(),
+                "source_ref": "refs/heads/main",
+                "stage": req.stage,
+                "shard_index": req.shard_index,
+                "shard_count": req.shard_count,
+                "request_sha256": sha(&serde_json::to_value(req).unwrap()),
+                "approval_sha256": approval_sha,
+                "catalog_sha256": "c".repeat(64),
+                "case_ids_sha256": r["case_ids_sha256"],
+                "expires_epoch": 2000,
+                "status": "passed",
+                "expected": 1,
+                "registered": 1,
+                "executed": 1,
+                "passed": 1,
+                "failed": 0,
+                "skipped": 0,
+                "receipt": {
+                    "name": format!("source-ci-{}-{}-of-{}.json", req.stage, req.shard_index, req.shard_count),
+                    "size": bytes.len(),
+                    "sha256": format!("{:x}", Sha256::digest(&bytes)),
+                    "role": "private-evidence",
+                },
+            })
+        })
+        .collect();
+
+    let run_val = json!({
+        "identity": identity(),
+        "source_ref": "refs/heads/main",
+        "catalog_sha256": "c".repeat(64),
+        "status": "completed",
+        "conclusion": "success",
+        "jobs": jobs,
+    });
+    let ok = source_status(&run_val, &handoffs, &request("source")).unwrap();
+    assert_eq!(ok["state"], "success");
+
+    // Dropping one shard handoff must turn the status to failure!
+    let missing_handoff = source_status(&run_val, &handoffs[..16], &request("source")).unwrap();
+    assert_eq!(missing_handoff["state"], "failure");
+}

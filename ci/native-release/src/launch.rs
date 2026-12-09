@@ -169,6 +169,9 @@ pub fn task_environment(parent: &Environment) -> Environment {
                     "LEAP_MACOS_FREERDP_CACHE_DIR",
                     "LEAP_MOBILE_FREERDP_CACHE_DIR",
                     "LEAP_MOBILE_SDK_ARCHIVES_DIR",
+                    "LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR",
+                    "LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR",
+                    "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR",
                 ]
                 .contains(&key.as_str()))
             || key.starts_with("LEAPTERM_")
@@ -187,6 +190,7 @@ pub fn task_environment(parent: &Environment) -> Environment {
             env.insert(key.clone(), value.clone());
         }
     }
+    crate::forward_public_toolchain_caches(parent, &mut env);
     env
 }
 /// Match the private application context's public trust-key contract before
@@ -631,6 +635,16 @@ pub fn run(command: &str) -> Result<()> {
             println!("No encrypted diagnostic produced by this job.");
             return Ok(());
         };
+        if artifact.kind == "diagnostics" {
+            crate::retained_artifacts::retain_diagnostics_direct(
+                &env,
+                &request.source_sha,
+                &artifact.path,
+                &artifact.scope,
+            )?;
+            println!("Encrypted diagnostic retained privately.");
+            return Ok(());
+        }
         Some(artifact)
     } else {
         None
@@ -705,23 +719,15 @@ pub fn run(command: &str) -> Result<()> {
             &acquisition,
         )?;
         println!("Native release phase: private-checkout");
-        source::git(
+        let full_history = command == "resolve" && !request.source_sha.is_empty();
+        request.source_sha = fetch_reviewed_branch(
             &src,
-            &git_args(&[
-                "-c",
-                "protocol.ssh.allow=always",
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "origin",
-                &format!(
-                    "+refs/heads/{}:refs/remotes/origin/reviewed",
-                    required(&env, "SOURCE_BRANCH")?
-                ),
-            ]),
+            required(&env, "SOURCE_BRANCH")?,
+            &request.source_sha,
+            full_history,
+            1,
             &acquisition,
         )?;
-        request.source_sha = source::resolve_revision(&src, &request.source_sha, &acquisition)?;
         if command == "resolve" {
             let timestamp = utf8(process::run(
                 Path::new("date"),
@@ -795,25 +801,7 @@ pub fn run(command: &str) -> Result<()> {
                 .map_err(|_| "Private build log unavailable")?;
         }
         if command == "windows-sdk" {
-            let digest = crate::windows_sdk::build(&src, &env, &mut bootstrap)?;
-            env.insert(
-                "LEAPTERM_WINDOWS_SDK_MANIFEST_SHA256".into(),
-                digest.clone(),
-            );
-            build_native_stage(
-                &src,
-                &root,
-                &env,
-                NativeStage::WindowsSdk(&request, "put"),
-                &mut bootstrap,
-            )?;
-            write_outputs(
-                &env,
-                &[
-                    ("manifest_sha256", &digest),
-                    ("source_sha", &request.source_sha),
-                ],
-            )?;
+            run_windows_sdk(&src, &root, &mut env, &request, &mut bootstrap)?;
         } else if command == "retain-artifacts" {
             build_native_stage(
                 &src,
@@ -862,6 +850,269 @@ pub fn build_and_dispatch(
         env,
         NativeStage::Release(request, command),
         bootstrap,
+    )
+}
+
+pub(crate) fn fetch_reviewed_branch(
+    src: &Path,
+    branch: &str,
+    requested_sha: &str,
+    full_history: bool,
+    min_depth: usize,
+    acquisition: &Environment,
+) -> Result<String> {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/reviewed");
+    if full_history {
+        source::git(
+            src,
+            &git_args(&[
+                "-c",
+                "protocol.ssh.allow=always",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                &refspec,
+            ]),
+            acquisition,
+        )?;
+        return source::resolve_revision(src, requested_sha, acquisition);
+    }
+    let depth_arg = format!("--depth={}", min_depth.max(1));
+    source::git(
+        src,
+        &git_args(&[
+            "-c",
+            "protocol.ssh.allow=always",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            &depth_arg,
+            "origin",
+            &refspec,
+        ]),
+        acquisition,
+    )?;
+    match source::resolve_revision(src, requested_sha, acquisition) {
+        Ok(sha) => Ok(sha),
+        Err(err) if requested_sha.is_empty() => Err(err),
+        Err(_) => {
+            let mut args = vec![
+                "-c".into(),
+                "protocol.ssh.allow=always".into(),
+                "fetch".into(),
+                "--quiet".into(),
+                "--no-tags".into(),
+            ];
+            if src.join(".git/shallow").exists() {
+                args.push("--unshallow".into());
+            }
+            args.push("origin".into());
+            args.push(refspec);
+            source::git(src, &args, acquisition)?;
+            source::resolve_revision(src, requested_sha, acquisition)
+        }
+    }
+}
+
+fn ensure_pinned_rust_toolchain(
+    root: &Path,
+    build: &Environment,
+    bootstrap: &mut fs::File,
+) -> Result<()> {
+    println!("Native release phase: native-toolchain");
+    if let Ok(installed) = process::run(
+        Path::new("rustup"),
+        &git_args(&["toolchain", "list"]),
+        root,
+        build,
+        Duration::from_secs(30),
+        None,
+    ) && String::from_utf8_lossy(&installed)
+        .lines()
+        .any(|line| line.starts_with("1.95.0-"))
+    {
+        return Ok(());
+    }
+    process::run(
+        Path::new("rustup"),
+        &git_args(&[
+            "toolchain",
+            "install",
+            "1.95.0",
+            "--profile",
+            "minimal",
+            "--no-self-update",
+        ]),
+        root,
+        build,
+        Duration::from_secs(900),
+        Some(bootstrap),
+    )?;
+    Ok(())
+}
+
+fn run_windows_sdk(
+    src: &Path,
+    root: &Path,
+    env: &mut Environment,
+    request: &Request,
+    bootstrap: &mut fs::File,
+) -> Result<()> {
+    let checkout = clean_environment(env);
+    let (binary, build_env) =
+        build_release_cli(src, root, env, &request.source_sha, true, bootstrap)?;
+    let runner = PathBuf::from(required(env, "RUNNER_TEMP")?)
+        .canonicalize()
+        .map_err(|_| "SDK runner directory invalid")?;
+    let prefix = runner.join("windows-native-sdk");
+    let sdk_key = crate::windows_sdk::cache_key(src, env)?;
+
+    let mut sdk_env =
+        crate::retained_artifacts::storage_environment(env, src, &request.source_sha)?;
+    for key in [
+        "HOME",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+        "CARGO_BUILD_JOBS",
+    ] {
+        sdk_env.insert(key.into(), build_env[key].clone());
+    }
+    sdk_env.insert(
+        "LEAP_RELEASE_SOURCE_ROOT".into(),
+        src.to_string_lossy().into_owned(),
+    );
+    sdk_env.insert("LEAP_WINDOWS_SDK_CACHE_KEY_SHA256".into(), sdk_key.clone());
+    apply_stage_boundary_env(
+        &NativeStage::WindowsSdk(request, "put"),
+        env,
+        src,
+        root,
+        &mut sdk_env,
+    )?;
+
+    if fs::symlink_metadata(&prefix).is_ok() {
+        fs::remove_dir_all(&prefix)
+            .map_err(|_| "Windows SDK stale directory could not be cleared")?;
+    }
+
+    println!("Native release phase: windows-sdk-r2-lookup");
+    let mut from_r2_cache = false;
+    let mut digest: Option<String> = None;
+    if let Ok(out) = process::run(
+        &binary,
+        &[
+            "helper".into(),
+            "artifacts".into(),
+            "windows-sdk-cache-get".into(),
+            "--prefix".into(),
+            prefix.to_string_lossy().into_owned(),
+            "--key-sha256".into(),
+            sdk_key.clone(),
+        ],
+        root,
+        &sdk_env,
+        Duration::from_secs(900),
+        Some(bootstrap),
+    ) && let Ok(parsed) = crate::json::parse(&out)
+        && parsed["status"] == "hit"
+        && let Some(expected_manifest) = parsed["manifest_sha256"]
+            .as_str()
+            .filter(|value| crate::source_api::hash(value))
+    {
+        match crate::windows_sdk::verify_prefix(
+            src,
+            env,
+            &prefix,
+            Some(expected_manifest),
+            bootstrap,
+        ) {
+            Ok(verified) => {
+                println!("Windows SDK R2 cache hit verified.");
+                from_r2_cache = true;
+                digest = Some(verified);
+            }
+            Err(_) => {
+                eprintln!("Windows SDK R2 cache verification failed; rebuilding from source.");
+                if fs::symlink_metadata(&prefix).is_ok() {
+                    let _ = fs::remove_dir_all(&prefix);
+                }
+            }
+        }
+    }
+
+    let digest = match digest {
+        Some(verified) => verified,
+        None => {
+            if fs::symlink_metadata(&prefix).is_ok() {
+                fs::remove_dir_all(&prefix)
+                    .map_err(|_| "Windows SDK stale directory could not be cleared")?;
+            }
+            crate::windows_sdk::build(src, env, bootstrap)?
+        }
+    };
+
+    source::verify_tools(src, &checkout)?;
+    source::verify(src, &request.source_sha, &checkout, false, 0)?;
+    env.insert(
+        "LEAPTERM_WINDOWS_SDK_MANIFEST_SHA256".into(),
+        digest.clone(),
+    );
+
+    if from_r2_cache {
+        sdk_env.remove("LEAP_WINDOWS_SDK_CACHE_KEY_SHA256");
+    }
+
+    println!("Native release phase: private-task");
+    process::run(
+        &binary,
+        &[
+            "helper".into(),
+            "artifacts".into(),
+            "windows-sdk-put".into(),
+            "--prefix".into(),
+            prefix.to_string_lossy().into_owned(),
+            "--manifest-sha256".into(),
+            digest.clone(),
+        ],
+        root,
+        &sdk_env,
+        Duration::from_secs(10000),
+        Some(bootstrap),
+    )?;
+
+    if !from_r2_cache
+        && let Err(err) = process::run(
+            &binary,
+            &[
+                "helper".into(),
+                "artifacts".into(),
+                "windows-sdk-cache-put".into(),
+                "--prefix".into(),
+                prefix.to_string_lossy().into_owned(),
+                "--manifest-sha256".into(),
+                digest.clone(),
+                "--key-sha256".into(),
+                sdk_key,
+            ],
+            root,
+            &sdk_env,
+            Duration::from_secs(900),
+            Some(bootstrap),
+        )
+    {
+        eprintln!("Windows SDK R2 cache store skipped: {err}");
+    }
+
+    source::verify_tools(src, &checkout)?;
+    source::verify(src, &request.source_sha, &checkout, false, 0)?;
+    write_outputs(
+        env,
+        &[
+            ("manifest_sha256", &digest),
+            ("source_sha", &request.source_sha),
+        ],
     )
 }
 
@@ -916,6 +1167,9 @@ pub(crate) fn build_release_cli(
         })
         .to_string();
     build.insert("CARGO_BUILD_JOBS".into(), cargo_jobs);
+    build.insert("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), "0".into());
+    build.insert("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "256".into());
+    build.insert("CARGO_PROFILE_RELEASE_STRIP".into(), "none".into());
     let manifest = src.join("tools/release-cli/Cargo.toml");
     if !manifest.is_file() || !src.join("tools/release-cli/Cargo.lock").is_file() {
         return Err("Pinned source does not contain native release tooling");
@@ -926,22 +1180,7 @@ pub(crate) fn build_release_cli(
         "leap-release"
     };
     let binary = root.join("native-target/release").join(binary_name);
-    println!("Native release phase: native-toolchain");
-    process::run(
-        Path::new("rustup"),
-        &git_args(&[
-            "toolchain",
-            "install",
-            "1.95.0",
-            "--profile",
-            "minimal",
-            "--no-self-update",
-        ]),
-        root,
-        &build,
-        Duration::from_secs(900),
-        Some(bootstrap),
-    )?;
+    ensure_pinned_rust_toolchain(root, &build, bootstrap)?;
     if !skip_tool_tests {
         println!("Native release phase: native-tool-tests");
         process::run(
@@ -1068,10 +1307,13 @@ fn build_native_stage(
         return Err("Pinned source does not contain native release tooling");
     }
     let skip_tool_tests = match &stage {
-        NativeStage::RetainedArtifacts(_, _) | NativeStage::WindowsSdk(_, _) => true,
+        NativeStage::Ci(_)
+        | NativeStage::RetainedArtifacts(_, _)
+        | NativeStage::WindowsSdk(_, _) => true,
         NativeStage::Release(
             _,
-            "sign-public-candidates"
+            "agent-run"
+            | "sign-public-candidates"
             | "prepare-publication"
             | "prepare-private-final-archive"
             | "verify-private-final-archive"
@@ -1080,28 +1322,18 @@ fn build_native_stage(
         NativeStage::Release(request, "verify-build") => !request.run_test,
         _ => false,
     };
+    if matches!(&stage, NativeStage::Ci(_)) {
+        build.insert("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), "0".into());
+        build.insert("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "256".into());
+        build.insert("CARGO_PROFILE_RELEASE_STRIP".into(), "none".into());
+    }
     let binary_name = if cfg!(windows) {
         "leap-release.exe"
     } else {
         "leap-release"
     };
     let binary = root.join("native-target/release").join(binary_name);
-    println!("Native release phase: native-toolchain");
-    process::run(
-        Path::new("rustup"),
-        &git_args(&[
-            "toolchain",
-            "install",
-            "1.95.0",
-            "--profile",
-            "minimal",
-            "--no-self-update",
-        ]),
-        root,
-        &build,
-        Duration::from_secs(900),
-        Some(bootstrap),
-    )?;
+    ensure_pinned_rust_toolchain(root, &build, bootstrap)?;
     if !skip_tool_tests {
         println!("Native release phase: native-tool-tests");
         process::run(
@@ -1186,6 +1418,10 @@ fn build_native_stage(
         NativeStage::Release(request, command) => {
             task.insert("RELEASE_REQUEST".into(), request.normalized()?);
             task.remove("WINDOWS_PREVIEW_OUTPUT_DIR");
+            task.remove("LEAP_VERIFIED_PRE_RELEASE_CI");
+            if request.verified_pre_release_ci && !request.build_only {
+                task.insert("LEAP_VERIFIED_PRE_RELEASE_CI".into(), "1".into());
+            }
             crate::private_final_archive::forward(
                 env,
                 request,
@@ -1288,7 +1524,10 @@ fn build_native_stage(
             let request_path = work.join("ci-request.json");
             let raw = serde_json::to_vec(request).map_err(|_| "Invalid CI request encoding")?;
             private_file(&request_path, &raw)?;
-            task.insert("CARGO_BUILD_JOBS".into(), "2".into());
+            task.insert(
+                "CARGO_BUILD_JOBS".into(),
+                crate::ci_request::ci_cargo_build_jobs(),
+            );
             (
                 vec![
                     "ci".into(),

@@ -112,6 +112,7 @@ pub fn verification_environment(env: &Environment) -> Environment {
             }
         }
     }
+    crate::forward_public_toolchain_caches(env, &mut safe);
     safe
 }
 pub fn directory(env: &Environment) -> Result<PathBuf> {

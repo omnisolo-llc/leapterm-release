@@ -74,7 +74,10 @@ fn ci_child_cannot_inherit_source_signing_writer_or_command_file_credentials() {
         assert!(!child.contains_key(key), "credential boundary: {key}");
     }
     assert_eq!(child["GITHUB_REPOSITORY"], "omnisolo-llc/leapterm-release");
-    assert_eq!(child["CARGO_BUILD_JOBS"], "2");
+    let expected_jobs = leap_release_launcher::ci_request::ci_cargo_build_jobs();
+    let jobs_num: usize = expected_jobs.parse().unwrap();
+    assert!((1..=4).contains(&jobs_num));
+    assert_eq!(child["CARGO_BUILD_JOBS"], expected_jobs);
     assert_eq!(
         serde_json::from_str::<Value>(&child["SOURCE_CI_REQUEST"]).unwrap(),
         request()

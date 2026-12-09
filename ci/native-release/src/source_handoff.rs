@@ -3,7 +3,7 @@
 //! configuration grants authority to upload other data. No deletion exists.
 use crate::{
     Environment, Result,
-    ci_request::{CI_STAGES, PipelineIdentity, SourceCiRequest},
+    ci_request::{CI_STAGES, MAX_CI_CELLS, PipelineIdentity, SourceCiRequest, valid_shard_spec},
     guards,
     source_api::{
         self, GitHubApi, Role, SourceApi, digest, fields, hash, json_digest, number, text,
@@ -204,10 +204,30 @@ fn names(request: &SourceCiRequest) -> (String, String) {
     (format!("{base}.json"), format!("{base}.handoff.json"))
 }
 fn allowed_name(name: &str) -> bool {
-    CI_STAGES.iter().any(|stage| {
-        name == format!("source-ci-{stage}-0-of-1.json")
-            || name == format!("source-ci-{stage}-0-of-1.handoff.json")
-    })
+    let Some(rest) = name.strip_prefix("source-ci-") else {
+        return false;
+    };
+    let Some(core) = rest
+        .strip_suffix(".handoff.json")
+        .or_else(|| rest.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    let Some((stage_and_idx, count_str)) = core.rsplit_once("-of-") else {
+        return false;
+    };
+    let Some((stage, idx_str)) = stage_and_idx.rsplit_once('-') else {
+        return false;
+    };
+    let Ok(shard_index) = idx_str.parse::<u16>() else {
+        return false;
+    };
+    let Ok(shard_count) = count_str.parse::<u16>() else {
+        return false;
+    };
+    idx_str == shard_index.to_string()
+        && count_str == shard_count.to_string()
+        && valid_shard_spec(stage, shard_index, shard_count)
 }
 pub fn verify_handoff_metadata(value: &Value, identity: &Value, stage: &str) -> Result<()> {
     fields(
@@ -236,13 +256,16 @@ pub fn verify_handoff_metadata(value: &Value, identity: &Value, stage: &str) -> 
         ],
     )?;
     let id = PipelineIdentity::parse(identity)?;
+    let shard_index = u16::try_from(number(value, "shard_index")?)
+        .map_err(|_| "Source-CI handoff identity changed")?;
+    let shard_count = u16::try_from(number(value, "shard_count")?)
+        .map_err(|_| "Source-CI handoff identity changed")?;
     if value["schema"] != 1
         || value["purpose"] != "source-ci-stage-handoff"
         || PipelineIdentity::parse(&value["identity"])? != id
         || value["stage"] != stage
         || !CI_STAGES.contains(&stage)
-        || value["shard_index"] != 0
-        || value["shard_count"] != 1
+        || !valid_shard_spec(stage, shard_index, shard_count)
     {
         return Err("Source-CI handoff identity changed");
     }
@@ -390,7 +413,7 @@ fn assets(api: &mut dyn SourceApi, source_repo: &str, release: u64) -> Result<Ve
                 return Err("Source-CI stage asset inventory denied");
             }
             result.push(row.clone());
-            if result.len() > CI_STAGES.len() * 2 {
+            if result.len() > MAX_CI_CELLS * 2 {
                 return Err("Source-CI asset inventory exceeds bound");
             }
         }
@@ -444,7 +467,7 @@ fn put_once(
         download(api, source_repo, asset, bytes.len() as u64, &expected, max)?;
         return Ok(());
     }
-    if existing.len() >= CI_STAGES.len() * 2 || candidate(api, approval)? != Some(release) {
+    if existing.len() >= MAX_CI_CELLS * 2 || candidate(api, approval)? != Some(release) {
         return Err("Source-CI candidate upload identity changed");
     }
     require_private(api, source_repo)?;
@@ -722,7 +745,7 @@ pub fn cleanup_candidates(metadata: &Value, now_epoch: u64) -> Result<Value> {
         let Some(assets) = release["assets"].as_array() else {
             continue;
         };
-        if assets.len() > CI_STAGES.len() * 2
+        if assets.len() > MAX_CI_CELLS * 2
             || assets.iter().any(|a| {
                 !a["name"].as_str().is_some_and(allowed_name)
                     || a["state"] != "uploaded"

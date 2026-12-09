@@ -3,8 +3,8 @@
 //! successful status requires fresh run metadata and actual verified bytes.
 use crate::{
     Environment, Result,
-    ci_request::{BUILDER_REPOSITORY, CI_STAGES, SourceCiRequest},
-    source_api::{self, GitHubApi, Role, SourceApi, fields, text},
+    ci_request::{BUILDER_REPOSITORY, CI_STAGES, MAX_CI_CELLS, SourceCiRequest, job_name},
+    source_api::{self, GitHubApi, Role, SourceApi, fields, number, text},
     source_discovery::{
         acquire_approval, correlation_id, fresh_source, hosted_job, require_origin, run_jobs,
         subject_run,
@@ -12,7 +12,7 @@ use crate::{
     source_handoff::{read_handoffs, verify_handoff_metadata},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CONTEXT: &str = "leapterm/public-source-ci";
 /// Decision layer only. The runtime reporter below acquires and verifies the
@@ -58,34 +58,24 @@ pub fn source_status(run: &Value, handoffs: &[Value], request: &SourceCiRequest)
     let jobs = run["jobs"]
         .as_array()
         .ok_or("Source-CI report jobs unavailable")?;
-    if jobs.len() > 1000 || handoffs.len() > CI_STAGES.len() {
+    if jobs.len() > 1000 || handoffs.len() > MAX_CI_CELLS {
         return Err("Source-CI report exceeds bound");
     }
-    let mut names = BTreeSet::new();
-    let expected_names = std::iter::once("policy".to_owned())
-        .chain(CI_STAGES.iter().map(|s| format!("ci [{s}]")))
-        .collect::<BTreeSet<_>>();
-    for job in jobs {
-        fields(job, &["name", "status", "conclusion"])?;
-        let name = text(job, "name")?;
-        if !names.insert(name.to_owned()) {
-            return Err("Duplicate Source-CI matrix job");
-        }
-        if !expected_names.contains(name)
-            || job["status"] != "completed"
-            || job["conclusion"] != "success"
-        {
-            complete = false;
-        }
-    }
-    complete &= names == expected_names;
-    let mut stages = BTreeSet::new();
+    let mut stage_shards: BTreeMap<&str, (u16, BTreeSet<u16>)> = BTreeMap::new();
     let mut approval = None;
     let mut expiry = None;
     for handoff in handoffs {
         let stage = text(handoff, "stage")?;
         verify_handoff_metadata(handoff, &identity, stage)?;
-        if !stages.insert(stage)
+        let shard_index = u16::try_from(number(handoff, "shard_index")?)
+            .map_err(|_| "Source-CI handoff report binding changed")?;
+        let shard_count = u16::try_from(number(handoff, "shard_count")?)
+            .map_err(|_| "Source-CI handoff report binding changed")?;
+        let entry = stage_shards
+            .entry(stage)
+            .or_insert_with(|| (shard_count, BTreeSet::new()));
+        if entry.0 != shard_count
+            || !entry.1.insert(shard_index)
             || handoff["source_ref"] != request.source_ref
             || handoff["catalog_sha256"] != run["catalog_sha256"]
         {
@@ -99,7 +89,32 @@ pub fn source_status(run: &Value, handoffs: &[Value], request: &SourceCiRequest)
         approval = Some(&handoff["approval_sha256"]);
         expiry = Some(&handoff["expires_epoch"]);
     }
-    complete &= stages == CI_STAGES.into_iter().collect();
+    let handoffs_complete = stage_shards.len() == CI_STAGES.len()
+        && stage_shards
+            .values()
+            .all(|(count, indices)| indices.len() == *count as usize);
+    let mut expected_names = BTreeSet::from(["policy".to_owned()]);
+    for stage in CI_STAGES {
+        let count = stage_shards.get(stage).map_or(1, |(c, _)| *c);
+        for idx in 0..count {
+            expected_names.insert(job_name(stage, idx, count));
+        }
+    }
+    let mut names = BTreeSet::new();
+    for job in jobs {
+        fields(job, &["name", "status", "conclusion"])?;
+        let name = text(job, "name")?;
+        if !names.insert(name.to_owned()) {
+            return Err("Duplicate Source-CI matrix job");
+        }
+        if !expected_names.contains(name)
+            || job["status"] != "completed"
+            || job["conclusion"] != "success"
+        {
+            complete = false;
+        }
+    }
+    complete &= names == expected_names && handoffs_complete;
     let (state, description) = if complete {
         ("success", "All required source CI cases passed.")
     } else if status != "completed" {
