@@ -183,6 +183,336 @@ export function ipaHasShebangFlutterAssetTxt(ipaPath) {
   }
 }
 
+export const MACOS_APP_STORE_STRIPPED_INFO_PLIST_KEYS = Object.freeze([
+  'SMPrivilegedExecutables',
+  'LeapUpdateDistribution',
+  'SUFeedURL',
+  'SUPublicEDKey',
+  'SUEnableInstallerLauncherService',
+  'SUVerifyUpdateBeforeExtraction',
+  'SURequireSignedFeed',
+  'SUEnableAutomaticChecks',
+  'SUAutomaticallyUpdate',
+  'SUAllowsAutomaticUpdates',
+  'SUSignedFeedFailureExpirationInterval',
+]);
+
+export function buildMacosAppStoreEntitlementsPlist({
+  includeAssociatedDomains = false,
+} = {}) {
+  const associatedDomainsBlock = includeAssociatedDomains
+    ? `\t<key>com.apple.developer.associated-domains</key>\n\t<array>\n\t\t<string>webcredentials:leapterm.com</string>\n\t\t<string>applinks:cloud.leapterm.com</string>\n\t</array>\n`
+    : '';
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+${associatedDomainsBlock}\t<key>com.apple.security.app-sandbox</key>
+\t<true/>
+\t<key>com.apple.security.network.client</key>
+\t<true/>
+\t<key>com.apple.security.network.server</key>
+\t<true/>
+\t<key>com.apple.security.device.audio-input</key>
+\t<true/>
+\t<key>com.apple.security.files.user-selected.read-write</key>
+\t<true/>
+</dict>
+</plist>
+`;
+}
+
+export function buildMacosSandboxInheritEntitlementsPlist() {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>com.apple.security.app-sandbox</key>
+\t<true/>
+\t<key>com.apple.security.inherit</key>
+\t<true/>
+</dict>
+</plist>
+`;
+}
+
+function readBalancedPlistElementEnd(xml, startIdx) {
+  let cursor = startIdx;
+  while (cursor < xml.length && /\s/.test(xml[cursor])) {
+    cursor += 1;
+  }
+  if (xml[cursor] !== '<') return -1;
+  const firstClose = xml.indexOf('>', cursor);
+  if (firstClose < 0) return -1;
+  const openTag = xml.slice(cursor, firstClose + 1);
+  if (openTag.endsWith('/>')) {
+    return firstClose + 1;
+  }
+  const tagMatch = /^<([A-Za-z0-9_:-]+)/.exec(openTag);
+  if (!tagMatch) return -1;
+  let depth = 1;
+  let pos = firstClose + 1;
+  while (pos < xml.length && depth > 0) {
+    const lt = xml.indexOf('<', pos);
+    if (lt < 0) return -1;
+    if (xml.startsWith('<!--', lt)) {
+      const commentEnd = xml.indexOf('-->', lt + 4);
+      if (commentEnd < 0) return -1;
+      pos = commentEnd + 3;
+      continue;
+    }
+    const gt = xml.indexOf('>', lt);
+    if (gt < 0) return -1;
+    const tag = xml.slice(lt, gt + 1);
+    if (tag.startsWith('</')) {
+      depth -= 1;
+    } else if (!tag.endsWith('/>') && !tag.startsWith('<!') && !tag.startsWith('<?')) {
+      depth += 1;
+    }
+    pos = gt + 1;
+  }
+  return depth === 0 ? pos : -1;
+}
+
+function readXmlPlistBytes(infoPlistPath, execFileImpl = execFileSync) {
+  if (!fs.existsSync(infoPlistPath)) return '';
+  const rawBytes = fs.readFileSync(infoPlistPath);
+  if (rawBytes.subarray(0, 8).toString('latin1') === 'bplist00') {
+    execFileImpl('plutil', ['-convert', 'xml1', infoPlistPath], {
+      stdio: 'pipe',
+    });
+  }
+  return fs.readFileSync(infoPlistPath, 'utf8');
+}
+
+function assertMasBundleHasNoDirectSparkleBuild(
+  appPath,
+  { contentsDir, infoPlistPath, execFileImpl = execFileSync } = {},
+) {
+  if (fs.existsSync(path.join(contentsDir, 'Frameworks', 'Sparkle.framework'))) {
+    throw new Error(
+      'Refusing to package direct Sparkle macOS build for Mac App Store: Sparkle.framework is strongly linked and LEAP_MACOS_APP_STORE is compiled false; build a dedicated Mac App Store flavor (-macos-appstore.pkg or -macos-appstore-arm64.zip) with --dart-define=LEAP_MACOS_APP_STORE=true',
+    );
+  }
+  const xml = readXmlPlistBytes(infoPlistPath, execFileImpl);
+  if (xml) {
+    const directDistribution =
+      /<key>\s*LeapUpdateDistribution\s*<\/key>\s*<string>\s*direct\s*<\/string>/.test(
+        xml,
+      );
+    const hasSparkleFeed =
+      /<key>\s*SUFeedURL\s*<\/key>/.test(xml) ||
+      /<key>\s*SUPublicEDKey\s*<\/key>/.test(xml);
+    if (directDistribution || hasSparkleFeed) {
+      throw new Error(
+        'Refusing to package direct Sparkle macOS build for Mac App Store: Info.plist indicates direct updater distribution (LEAP_MACOS_APP_STORE=false); build a dedicated Mac App Store flavor with --dart-define=LEAP_MACOS_APP_STORE=true',
+      );
+    }
+  }
+  const mainExec = readMainExecutableFromInfoPlist(infoPlistPath);
+  const mainExecPath = path.join(contentsDir, 'MacOS', mainExec);
+  if (
+    fs.existsSync(mainExecPath) &&
+    (process.platform === 'darwin' || execFileImpl !== execFileSync)
+  ) {
+    const otoolOut = String(
+      execFileImpl('otool', ['-L', mainExecPath], { encoding: 'utf8' }) || '',
+    );
+    if (/Sparkle\.framework/i.test(otoolOut)) {
+      throw new Error(
+        `Refusing to package ${path.basename(appPath)} for Mac App Store: Mach-O binary links Sparkle.framework (otool -L); build a dedicated non-Sparkle MAS binary`,
+      );
+    }
+  }
+}
+
+export function stripMacosInfoPlistKeys(
+  infoPlistPath,
+  {
+    keys = MACOS_APP_STORE_STRIPPED_INFO_PLIST_KEYS,
+    execFileImpl = execFileSync,
+  } = {},
+) {
+  if (!fs.existsSync(infoPlistPath)) return [];
+  const xml = readXmlPlistBytes(infoPlistPath, execFileImpl);
+  const rootDictOpen = /<dict(?:\s[^>]*)?>/.exec(xml);
+  if (!rootDictOpen) return [];
+  const stripSet = new Set(keys);
+  const removed = [];
+  const removals = [];
+  let cursor = rootDictOpen.index + rootDictOpen[0].length;
+  while (cursor < xml.length) {
+    const lt = xml.indexOf('<', cursor);
+    if (lt < 0) break;
+    if (xml.startsWith('<!--', lt)) {
+      const commentEnd = xml.indexOf('-->', lt + 4);
+      if (commentEnd < 0) break;
+      cursor = commentEnd + 3;
+      continue;
+    }
+    if (xml.startsWith('</dict>', lt)) {
+      break;
+    }
+    if (xml.startsWith('<key>', lt)) {
+      const keyEnd = xml.indexOf('</key>', lt + 5);
+      if (keyEnd < 0) break;
+      const keyName = xml.slice(lt + 5, keyEnd).trim();
+      const valEnd = readBalancedPlistElementEnd(xml, keyEnd + 6);
+      if (valEnd < 0) break;
+      if (stripSet.has(keyName)) {
+        let removeStart = lt;
+        while (removeStart > 0 && (xml[removeStart - 1] === ' ' || xml[removeStart - 1] === '\t')) {
+          removeStart -= 1;
+        }
+        let removeEnd = valEnd;
+        if (xml[removeEnd] === '\r') removeEnd += 1;
+        if (xml[removeEnd] === '\n') removeEnd += 1;
+        removals.push([removeStart, removeEnd]);
+        removed.push(keyName);
+      }
+      cursor = valEnd;
+      continue;
+    }
+    const end = readBalancedPlistElementEnd(xml, lt);
+    if (end < 0) break;
+    cursor = end;
+  }
+  if (removals.length > 0) {
+    let updated = '';
+    let prev = 0;
+    for (const [start, end] of removals) {
+      updated += xml.slice(prev, start);
+      prev = end;
+    }
+    updated += xml.slice(prev);
+    fs.writeFileSync(infoPlistPath, updated, 'utf8');
+  }
+  return removed;
+}
+
+function readMainExecutableFromInfoPlist(infoPlistPath) {
+  try {
+    if (!fs.existsSync(infoPlistPath)) return 'LeapTerm';
+    const xml = fs.readFileSync(infoPlistPath, 'utf8');
+    const m = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([^<]+)<\/string>/.exec(
+      xml,
+    );
+    return m ? m[1].trim() : 'LeapTerm';
+  } catch {
+    return 'LeapTerm';
+  }
+}
+
+function removeIfEmptyDir(dirPath) {
+  try {
+    if (fs.existsSync(dirPath) && fs.readdirSync(dirPath).length === 0) {
+      fs.rmdirSync(dirPath);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function sanitizeMacosBundleForAppStore(
+  appPath,
+  { masProvisioningProfileBase64 = '', execFileImpl = execFileSync } = {},
+) {
+  const contentsDir = path.join(appPath, 'Contents');
+  if (!fs.existsSync(contentsDir)) {
+    return {
+      hasBundleContents: false,
+      hasMasProvisioningProfile: false,
+      removedKeys: [],
+    };
+  }
+  const infoPlistPath = path.join(contentsDir, 'Info.plist');
+  assertMasBundleHasNoDirectSparkleBuild(appPath, {
+    contentsDir,
+    infoPlistPath,
+    execFileImpl,
+  });
+  fs.rmSync(path.join(contentsDir, 'updater-licenses'), {
+    recursive: true,
+    force: true,
+  });
+  const launchServicesDir = path.join(contentsDir, 'Library', 'LaunchServices');
+  const launchDaemonsDir = path.join(contentsDir, 'Library', 'LaunchDaemons');
+  fs.rmSync(path.join(launchServicesDir, 'com.leapterm.app.vpn-helper'), {
+    force: true,
+  });
+  fs.rmSync(path.join(launchDaemonsDir, 'com.leapterm.app.vpn-helper.plist'), {
+    force: true,
+  });
+  removeIfEmptyDir(launchServicesDir);
+  removeIfEmptyDir(launchDaemonsDir);
+  removeIfEmptyDir(path.join(contentsDir, 'Library'));
+
+  const embeddedProfilePath = path.join(contentsDir, 'embedded.provisionprofile');
+  fs.rmSync(embeddedProfilePath, { force: true });
+  const trimmedProfile = String(masProvisioningProfileBase64 || '').trim();
+  if (trimmedProfile) {
+    maskGithubSecretValue(trimmedProfile);
+    fs.writeFileSync(embeddedProfilePath, Buffer.from(trimmedProfile, 'base64'), {
+      mode: 0o644,
+    });
+  }
+
+  const removedKeys = stripMacosInfoPlistKeys(infoPlistPath, { execFileImpl });
+  return {
+    hasBundleContents: true,
+    hasMasProvisioningProfile: fs.existsSync(embeddedProfilePath),
+    removedKeys,
+  };
+}
+
+export function collectMacosNestedSigningTargets(appPath) {
+  const contentsDir = path.join(appPath, 'Contents');
+  if (!fs.existsSync(contentsDir)) return [];
+  const mainExecutable = readMainExecutableFromInfoPlist(
+    path.join(contentsDir, 'Info.plist'),
+  );
+  const targets = [];
+  const seen = new Set();
+  const addTarget = (targetPath, inheritSandbox) => {
+    if (seen.has(targetPath)) return;
+    seen.add(targetPath);
+    targets.push({ path: targetPath, inheritSandbox });
+  };
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        if (
+          entry.name.endsWith('.framework') ||
+          entry.name.endsWith('.appex') ||
+          entry.name.endsWith('.xpc')
+        ) {
+          addTarget(full, entry.name.endsWith('.appex') || entry.name.endsWith('.xpc'));
+        }
+      } else if (entry.isFile()) {
+        const rel = path.relative(contentsDir, full).split(path.sep).join('/');
+        if (entry.name.endsWith('.dylib') || entry.name.endsWith('.so')) {
+          addTarget(full, false);
+        } else if (
+          rel.startsWith('Helpers/') ||
+          (rel.startsWith('MacOS/') && entry.name !== mainExecutable)
+        ) {
+          addTarget(full, true);
+        }
+      }
+    }
+  };
+  walk(contentsDir);
+  targets.sort(
+    (a, b) =>
+      b.path.split(path.sep).length - a.path.split(path.sep).length ||
+      a.path.localeCompare(b.path),
+  );
+  return targets;
+}
+
 export function isExpiredPlayEditError(err) {
   const msg = String(err instanceof Error ? err.message : err || '');
   return (
@@ -2683,6 +3013,13 @@ export async function promoteAppleToAppStoreConnect({
             `macOS archive ${path.basename(packagePath)} does not contain a .app bundle`,
           );
         }
+        const appPath = path.join(extractDir, appName);
+        const masSanitized = sanitizeMacosBundleForAppStore(appPath, {
+          masProvisioningProfileBase64: String(
+            signing.MACOS_APP_STORE_PROVISIONING_PROFILE_BASE64 || '',
+          ).trim(),
+          execFileImpl,
+        });
         const certificatePrefix = [
           'MACOS_INSTALLER',
           'MACOS_DEVELOPER_ID_INSTALLER',
@@ -2698,11 +3035,24 @@ export async function promoteAppleToAppStoreConnect({
           : '';
         maskGithubSecretValue(certBase64);
         maskGithubSecretValue(certPassword);
-        if (certBase64) {
-          const p12Path = path.join(keyDir, 'installer.p12');
-          fs.writeFileSync(p12Path, Buffer.from(certBase64, 'base64'), {
-            mode: 0o600,
-          });
+        const appCertPrefix = [
+          'MACOS_APP_STORE',
+          'MACOS_APPLICATION',
+          'APPLE_DISTRIBUTION',
+          'IOS_DISTRIBUTION',
+          'IOS',
+        ].find((prefix) =>
+          String(signing[`${prefix}_CERTIFICATE_BASE64`] || '').trim(),
+        );
+        const appCertBase64 = appCertPrefix
+          ? String(signing[`${appCertPrefix}_CERTIFICATE_BASE64`]).trim()
+          : '';
+        const appCertPassword = appCertPrefix
+          ? String(signing[`${appCertPrefix}_CERTIFICATE_PASSWORD`] ?? '')
+          : '';
+        maskGithubSecretValue(appCertBase64);
+        maskGithubSecretValue(appCertPassword);
+        if (certBase64 || appCertBase64) {
           tempKeychain = path.join(keyDir, 'installer.keychain-db');
           const kcPass = crypto.randomBytes(24).toString('hex');
           maskGithubSecretValue(kcPass);
@@ -2717,24 +3067,52 @@ export async function promoteAppleToAppStoreConnect({
               ['unlock-keychain', '-p', kcPass, tempKeychain],
               { stdio: 'pipe' },
             );
-            execFileImpl(
-              'security',
-              [
-                'import',
-                p12Path,
-                '-P',
-                certPassword,
-                '-T',
-                '/usr/bin/productbuild',
-                '-T',
-                '/usr/bin/productsign',
-                '-f',
-                'pkcs12',
-                '-k',
-                tempKeychain,
-              ],
-              { stdio: 'pipe' },
-            );
+            if (certBase64) {
+              const p12Path = path.join(keyDir, 'installer.p12');
+              fs.writeFileSync(p12Path, Buffer.from(certBase64, 'base64'), {
+                mode: 0o600,
+              });
+              execFileImpl(
+                'security',
+                [
+                  'import',
+                  p12Path,
+                  '-P',
+                  certPassword,
+                  '-T',
+                  '/usr/bin/productbuild',
+                  '-T',
+                  '/usr/bin/productsign',
+                  '-f',
+                  'pkcs12',
+                  '-k',
+                  tempKeychain,
+                ],
+                { stdio: 'pipe' },
+              );
+            }
+            if (appCertBase64) {
+              const appP12Path = path.join(keyDir, 'mas-app.p12');
+              fs.writeFileSync(appP12Path, Buffer.from(appCertBase64, 'base64'), {
+                mode: 0o600,
+              });
+              execFileImpl(
+                'security',
+                [
+                  'import',
+                  appP12Path,
+                  '-P',
+                  appCertPassword,
+                  '-T',
+                  '/usr/bin/codesign',
+                  '-f',
+                  'pkcs12',
+                  '-k',
+                  tempKeychain,
+                ],
+                { stdio: 'pipe' },
+              );
+            }
             execFileImpl(
               'security',
               [
@@ -2752,13 +3130,117 @@ export async function promoteAppleToAppStoreConnect({
             throw new Error('macOS installer certificate import failed');
           }
         }
+        if (masSanitized.hasBundleContents) {
+          let appSigningIdentity = String(
+            signing.MACOS_APP_STORE_IDENTITY ||
+              signing.MACOS_APPLICATION_IDENTITY ||
+              signing.APPLE_DISTRIBUTION_IDENTITY ||
+              '',
+          ).trim();
+          if (!appSigningIdentity && appCertBase64 && tempKeychain) {
+            appSigningIdentity = 'Apple Distribution';
+            try {
+              const identitiesOutput = execFileImpl(
+                'security',
+                ['find-identity', '-v', '-p', 'codesigning', tempKeychain],
+                { encoding: 'utf8' },
+              );
+              const match =
+                String(identitiesOutput).match(
+                  /\b([0-9A-Fa-f]{40})\s+"(?:Apple Distribution|3rd Party Mac Developer Application)/,
+                ) ||
+                String(identitiesOutput).match(/\b([0-9A-Fa-f]{40})\b/) ||
+                String(identitiesOutput).match(/"([^"]+)"/);
+              if (match) {
+                appSigningIdentity = match[1];
+              }
+            } catch {
+              // fallback to 'Apple Distribution'
+            }
+          }
+          if (!appSigningIdentity) {
+            throw new Error(
+              'macOS App Store .zip packaging requires an app signing identity / certificate (MACOS_APP_STORE_IDENTITY, MACOS_APPLICATION_IDENTITY, APPLE_DISTRIBUTION_IDENTITY, or *_CERTIFICATE_BASE64) to sign the .app bundle with ReleaseAppStore entitlements before productbuild',
+            );
+          }
+          const masEntitlementsPath = path.join(
+            keyDir,
+            'ReleaseAppStore.entitlements',
+          );
+          fs.writeFileSync(
+            masEntitlementsPath,
+            buildMacosAppStoreEntitlementsPlist({
+              includeAssociatedDomains: masSanitized.hasMasProvisioningProfile,
+            }),
+            { mode: 0o600 },
+          );
+          const helperEntitlementsPath = path.join(
+            keyDir,
+            'SandboxInherit.entitlements',
+          );
+          fs.writeFileSync(
+            helperEntitlementsPath,
+            buildMacosSandboxInheritEntitlementsPlist(),
+            { mode: 0o600 },
+          );
+          const keychainArgs = tempKeychain
+            ? ['--keychain', tempKeychain]
+            : [];
+          for (const target of collectMacosNestedSigningTargets(appPath)) {
+            const nestedArgs = [
+              '-f',
+              '-s',
+              appSigningIdentity,
+              ...keychainArgs,
+              '--options',
+              'runtime',
+              ...(target.inheritSandbox
+                ? ['--entitlements', helperEntitlementsPath]
+                : ['--preserve-metadata=identifier,flags']),
+              target.path,
+            ];
+            try {
+              execFileImpl('codesign', nestedArgs, { stdio: 'pipe' });
+            } catch (err) {
+              throw new Error(
+                sanitizePublicLogText(err?.message || String(err)),
+              );
+            }
+          }
+          try {
+            execFileImpl(
+              'codesign',
+              [
+                '-f',
+                '-s',
+                appSigningIdentity,
+                ...keychainArgs,
+                '--options',
+                'runtime',
+                '--entitlements',
+                masEntitlementsPath,
+                appPath,
+              ],
+              { stdio: 'pipe' },
+            );
+            execFileImpl(
+              'codesign',
+              ['-v', '--deep', '--strict', appPath],
+              { stdio: 'pipe' },
+            );
+          } catch (err) {
+            throw new Error(
+              sanitizePublicLogText(err?.message || String(err)),
+            );
+          }
+        }
         const pkgPath = path.join(
           keyDir,
           `leapterm-${normalizedVersion}-macos.pkg`,
         );
         const productbuildArgs = [
           '--component',
-          path.join(extractDir, appName),
+          appPath,
           '/Applications',
           '--sign',
           installerIdentity,
@@ -4587,6 +5069,24 @@ export async function pruneGithubReleases({
   }
 }
 
+export function resolveMacosStoreAssetName(version, assetsByName) {
+  const normalizedVersion = String(version || '').trim().replace(/^v/, '');
+  const candidateNames = [
+    `leapterm-${normalizedVersion}-macos-appstore.pkg`,
+    `leapterm-${normalizedVersion}-macos.pkg`,
+    `leapterm-${normalizedVersion}-macos-appstore-arm64.zip`,
+  ];
+  const macosAssetName = candidateNames.find(
+    (name) => assetsByName && assetsByName.has(name),
+  );
+  if (!macosAssetName) {
+    throw new Error(
+      `macOS App Store / TestFlight promotion requires a dedicated Mac App Store build asset (${candidateNames.join(', ')}); direct Sparkle build leapterm-${normalizedVersion}-macos-arm64.zip cannot be repackaged for the Mac App Store`,
+    );
+  }
+  return macosAssetName;
+}
+
 export async function promoteRelease({
   version,
   expectedBuildNumber = '',
@@ -5497,11 +5997,14 @@ export async function promoteRelease({
     if (macosStoreAction && macosStoreAction !== 'none') {
       let macosPackagePath = '';
       if (['internal', 'testflight'].includes(macosStoreAction)) {
-        const macosZipName = `leapterm-${normalizedVersion}-macos-arm64.zip`;
-        macosPackagePath = await requireStagingAsset(macosZipName);
-        const macosShaPath = await requireStagingAsset(`${macosZipName}.sha256`);
+        const macosAssetName = resolveMacosStoreAssetName(
+          normalizedVersion,
+          assetsByName,
+        );
+        macosPackagePath = await requireStagingAsset(macosAssetName);
+        const macosShaPath = await requireStagingAsset(`${macosAssetName}.sha256`);
         const macosSigPath = await requireStagingAsset(
-          `${macosZipName}.sha256.sig`,
+          `${macosAssetName}.sha256.sig`,
         );
         const actualMacosSha = sha256Hex(fs.readFileSync(macosPackagePath));
         const recordedMacosSha = fs
@@ -5509,17 +6012,21 @@ export async function promoteRelease({
           .trim()
           .split(/\s+/)[0];
         if (actualMacosSha !== recordedMacosSha) {
-          throw new Error(`.sha256 mismatch for ${macosZipName}`);
+          throw new Error(`.sha256 mismatch for ${macosAssetName}`);
         }
         verifyGpgSignature(keyringPath, macosSigPath, macosShaPath);
       }
+      const mergedMacosSigningConfig =
+        mergeAppleSigningConfig(iosSigningConfigJson, macosSigningConfigJson) ||
+        macosSigningConfigJson ||
+        iosSigningConfigJson;
       const macosResult = await promoteMacosToAppStoreConnect({
         version: normalizedVersion,
         buildNumber: resolvedBuildNumber,
         action: macosStoreAction,
         automaticRelease: macosAutomaticRelease,
         packagePath: macosPackagePath,
-        macosSigningConfigJson: macosSigningConfigJson || iosSigningConfigJson,
+        macosSigningConfigJson: mergedMacosSigningConfig,
         internalTesterEmails,
         storeListings: resolvedStoreListings,
       });

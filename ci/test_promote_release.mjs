@@ -27,6 +27,8 @@ import {
   FORBIDDEN_PRIVATE_TARGETS,
   assertNoPrivateLeakInPublicMetadata,
   assertStoreTrackIsolation,
+  buildMacosAppStoreEntitlementsPlist,
+  buildMacosSandboxInheritEntitlementsPlist,
   buildEnvironmentRolloutPlan,
   buildPrivateIosStorageKeys,
   buildPublicReleaseBody,
@@ -34,6 +36,7 @@ import {
   buildRolloutBaseEnv,
   buildWranglerEnv,
   canonicalJson,
+  collectMacosNestedSigningTargets,
   createAppStoreConnectJwt,
   createZipBuffer,
   deployCompiledWebCdnAssets,
@@ -55,9 +58,11 @@ import {
   pruneGithubReleases,
   pruneSupersededPagesDeployments,
   resolveGpgSigningCredentials,
+  resolveMacosStoreAssetName,
   resolvePrivateStageRelease,
   resolveRolloutEnvironment,
   resolveStagingKeyringAssetName,
+  sanitizeMacosBundleForAppStore,
   sanitizePublicLogText,
   scanBufferForLeaks,
   scanDirectoryForLeaks,
@@ -5068,5 +5073,257 @@ test('publish-agent-repo.mjs enforces Phase 1->2->3->4 barriers while uploading 
   } finally {
     server.close();
     fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test('promoteMacosToAppStoreConnect rejects Sparkle/direct builds, fails closed without app signing identity, and signs MAS bundles with ReleaseAppStore entitlements before productbuild', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leap-mas-pkg-'));
+  try {
+    const appFixture = path.join(tempDir, 'LeapTerm.app');
+    const writeFile = (rel, content) => {
+      const target = path.join(appFixture, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    };
+    const masBasePlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>CFBundleExecutable</key>
+\t<string>LeapTerm</string>
+\t<key>CFBundleIdentifier</key>
+\t<string>com.leapterm.app</string>
+\t<key>CFBundleVersion</key>
+\t<string>42</string>
+\t<key>SMPrivilegedExecutables</key>
+\t<dict>
+\t\t<key>com.leapterm.app.vpn-helper</key>
+\t\t<string>identifier "com.leapterm.app.vpn-helper"</string>
+\t</dict>
+</dict>
+</plist>
+`;
+    const directInfoPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>LeapUpdateDistribution</key><string>direct</string>
+\t<key>SUFeedURL</key><string>https://updates.example.test/appcast.xml</string>
+\t<key>SUPublicEDKey</key><string>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</string>
+\t<key>CFBundleExecutable</key>
+\t<string>LeapTerm</string>
+\t<key>CFBundleIdentifier</key>
+\t<string>com.leapterm.app</string>
+\t<key>CFBundleVersion</key>
+\t<string>42</string>
+</dict>
+</plist>
+`;
+
+    // 0. resolveMacosStoreAssetName refuses direct Sparkle macos-arm64.zip fallback and prefers MAS artifacts.
+    assert.throws(
+      () =>
+        resolveMacosStoreAssetName('0.1.1', new Map([['leapterm-0.1.1-macos-arm64.zip', {}]])),
+      /requires a dedicated Mac App Store build asset/,
+    );
+    assert.equal(
+      resolveMacosStoreAssetName(
+        '0.1.1',
+        new Map([
+          ['leapterm-0.1.1-macos-arm64.zip', {}],
+          ['leapterm-0.1.1-macos-appstore-arm64.zip', {}],
+          ['leapterm-0.1.1-macos-appstore.pkg', {}],
+        ]),
+      ),
+      'leapterm-0.1.1-macos-appstore.pkg',
+    );
+    assert.equal(
+      resolveMacosStoreAssetName(
+        '0.1.1',
+        new Map([
+          ['leapterm-0.1.1-macos-arm64.zip', {}],
+          ['leapterm-0.1.1-macos-appstore-arm64.zip', {}],
+        ]),
+      ),
+      'leapterm-0.1.1-macos-appstore-arm64.zip',
+    );
+
+    // 1. Direct Sparkle.framework bundle or LeapUpdateDistribution=direct or Mach-O Sparkle linkage must fail closed.
+    writeFile('Contents/Info.plist', masBasePlist);
+    writeFile('Contents/MacOS/LeapTerm', 'main-binary');
+    writeFile('Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle', 'sparkle-bin');
+    assert.throws(
+      () => sanitizeMacosBundleForAppStore(appFixture),
+      /Sparkle\.framework/,
+    );
+    fs.rmSync(path.join(appFixture, 'Contents/Frameworks/Sparkle.framework'), {
+      recursive: true,
+      force: true,
+    });
+
+    writeFile('Contents/Info.plist', directInfoPlist);
+    assert.throws(
+      () => sanitizeMacosBundleForAppStore(appFixture),
+      /direct updater distribution|LEAP_MACOS_APP_STORE=false/,
+    );
+
+    writeFile('Contents/Info.plist', masBasePlist);
+    assert.throws(
+      () =>
+        sanitizeMacosBundleForAppStore(appFixture, {
+          execFileImpl: (cmd) => {
+            if (cmd === 'otool') {
+              return 'Contents/MacOS/LeapTerm:\n\t@rpath/Sparkle.framework/Versions/B/Sparkle (compatibility version 2.0.0)\n';
+            }
+            return '';
+          },
+        }),
+      /Mach-O binary links Sparkle\.framework/,
+    );
+
+    // 2. Non-Sparkle MAS bundle with residual helper items is sanitized properly.
+    writeFile('Contents/MacOS/leap-agent', 'agent-binary');
+    writeFile('Contents/Helpers/leapterm-command-runner', 'runner-binary');
+    writeFile('Contents/Frameworks/libclient_ffi.dylib', 'dylib-bytes');
+    writeFile('Contents/updater-licenses/Sparkle-2.10.0-LICENSE.txt', 'MIT');
+    writeFile('Contents/Library/LaunchServices/com.leapterm.app.vpn-helper', 'helper-bin');
+    writeFile('Contents/Library/LaunchDaemons/com.leapterm.app.vpn-helper.plist', '<plist/>');
+    writeFile('Contents/embedded.provisionprofile', 'direct-mac-profile');
+
+    const sanitizeRes = sanitizeMacosBundleForAppStore(appFixture, {
+      execFileImpl: () => '',
+    });
+    assert.equal(sanitizeRes.hasBundleContents, true);
+    assert.equal(sanitizeRes.hasMasProvisioningProfile, false);
+    assert.equal(fs.existsSync(path.join(appFixture, 'Contents/updater-licenses')), false);
+    assert.equal(fs.existsSync(path.join(appFixture, 'Contents/Library/LaunchServices/com.leapterm.app.vpn-helper')), false);
+    assert.equal(fs.existsSync(path.join(appFixture, 'Contents/Library/LaunchDaemons/com.leapterm.app.vpn-helper.plist')), false);
+    assert.equal(fs.existsSync(path.join(appFixture, 'Contents/Library')), false);
+    assert.equal(fs.existsSync(path.join(appFixture, 'Contents/embedded.provisionprofile')), false);
+    assert.equal(fs.existsSync(path.join(appFixture, 'Contents/Frameworks/libclient_ffi.dylib')), true);
+
+    const cleanedPlist = fs.readFileSync(path.join(appFixture, 'Contents/Info.plist'), 'utf8');
+    assert.equal(cleanedPlist.includes('SMPrivilegedExecutables'), false);
+    assert.equal(cleanedPlist.includes('com.leapterm.app.vpn-helper'), false);
+    assert.ok(cleanedPlist.includes('<string>com.leapterm.app</string>'));
+    assert.ok(cleanedPlist.includes('<string>LeapTerm</string>'));
+
+    const targets = collectMacosNestedSigningTargets(appFixture);
+    assert.deepEqual(
+      targets.map((t) => [path.relative(appFixture, t.path).split(path.sep).join('/'), t.inheritSandbox]),
+      [
+        ['Contents/Frameworks/libclient_ffi.dylib', false],
+        ['Contents/Helpers/leapterm-command-runner', true],
+        ['Contents/MacOS/leap-agent', true],
+      ],
+    );
+
+    const entNoProfile = buildMacosAppStoreEntitlementsPlist({ includeAssociatedDomains: false });
+    assert.ok(entNoProfile.includes('com.apple.security.app-sandbox'));
+    assert.equal(entNoProfile.includes('com.apple.developer.associated-domains'), false);
+    assert.equal(entNoProfile.includes('temporary-exception.mach-lookup.global-name'), false);
+    const entWithProfile = buildMacosAppStoreEntitlementsPlist({ includeAssociatedDomains: true });
+    assert.ok(entWithProfile.includes('com.apple.developer.associated-domains'));
+    assert.equal(entWithProfile.includes('temporary-exception.mach-lookup.global-name'), false);
+    const inheritEnt = buildMacosSandboxInheritEntitlementsPlist();
+    assert.ok(inheritEnt.includes('com.apple.security.inherit'));
+
+    // 3. Missing app signing identity on a bundle with Contents/ must fail closed (never package broken signature seal).
+    const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const p8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const macZipPath = path.join(tempDir, 'leapterm-0.1.1-macos-appstore-arm64.zip');
+    fs.writeFileSync(macZipPath, 'mas-zip-fixture');
+    const installerOnlyConfig = JSON.stringify({
+      APP_STORE_CONNECT_KEY_ID: 'ASCKEY1234',
+      APP_STORE_CONNECT_ISSUER_ID: '11111111-2222-3333-4444-555555555555',
+      APP_STORE_CONNECT_API_KEY_BASE64: Buffer.from(p8Pem, 'utf8').toString('base64'),
+      MACOS_INSTALLER_IDENTITY: '3rd Party Mac Developer Installer: OmniSolo LLC (TEAM123456)',
+      MACOS_INSTALLER_CERTIFICATE_BASE64: Buffer.from('installer-p12').toString('base64'),
+      MACOS_INSTALLER_CERTIFICATE_PASSWORD: 'installer-password',
+    });
+    await assert.rejects(
+      () =>
+        promoteMacosToAppStoreConnect({
+          version: '0.1.1',
+          buildNumber: '42',
+          action: 'testflight',
+          packagePath: macZipPath,
+          macosSigningConfigJson: installerOnlyConfig,
+          execFileImpl: (cmd, args) => {
+            if (cmd === 'ditto') {
+              const outApp = path.join(args[3], 'LeapTerm.app');
+              fs.cpSync(appFixture, outApp, { recursive: true });
+            }
+            return '';
+          },
+        }),
+      /requires an app signing identity \/ certificate/,
+    );
+
+    // 4. Full MAS re-sign & productbuild succeeds cleanly with app signing cert + MAS provisioning profile.
+    const signingConfig = JSON.stringify({
+      ...JSON.parse(installerOnlyConfig),
+      MACOS_APP_STORE_CERTIFICATE_BASE64: Buffer.from('app-p12').toString('base64'),
+      MACOS_APP_STORE_CERTIFICATE_PASSWORD: 'app-password',
+      MACOS_APP_STORE_PROVISIONING_PROFILE_BASE64: Buffer.from('mas-profile').toString('base64'),
+    });
+
+    const recordedCalls = [];
+    let observedMainEntitlements = '';
+    let observedHelperEntitlements = '';
+    let embeddedProfileInPkgInput = false;
+    const res = await promoteMacosToAppStoreConnect({
+      version: '0.1.1',
+      buildNumber: '42',
+      action: 'testflight',
+      packagePath: macZipPath,
+      macosSigningConfigJson: signingConfig,
+      execFileImpl: (cmd, args) => {
+        recordedCalls.push({ cmd, args });
+        if (cmd === 'ditto') {
+          const extractDir = args[3];
+          const outApp = path.join(extractDir, 'LeapTerm.app');
+          fs.cpSync(appFixture, outApp, { recursive: true });
+          fs.mkdirSync(path.join(outApp, 'Contents/Library/LaunchServices'), { recursive: true });
+          fs.writeFileSync(path.join(outApp, 'Contents/Library/LaunchServices/com.leapterm.app.vpn-helper'), 'helper');
+          fs.writeFileSync(path.join(outApp, 'Contents/Info.plist'), masBasePlist);
+          fs.writeFileSync(path.join(outApp, 'Contents/embedded.provisionprofile'), 'direct-profile');
+          return '';
+        }
+        if (cmd === 'security' && args[0] === 'find-identity') {
+          return '  1) AABBCCDDEEFF00112233445566778899AABBCCDD "Apple Distribution: OmniSolo LLC (TEAM123456)"\n     1 valid identities found';
+        }
+        if (cmd === 'codesign' && args[0] === '-f') {
+          const entIdx = args.indexOf('--entitlements');
+          if (entIdx >= 0) {
+            const entBody = fs.readFileSync(args[entIdx + 1], 'utf8');
+            if (args[args.length - 1].endsWith('LeapTerm.app')) {
+              observedMainEntitlements = entBody;
+            } else {
+              observedHelperEntitlements = entBody;
+            }
+          }
+        }
+        if (cmd === 'productbuild') {
+          const compApp = args[args.indexOf('--component') + 1];
+          embeddedProfileInPkgInput =
+            fs.readFileSync(path.join(compApp, 'Contents/embedded.provisionprofile'), 'utf8') === 'mas-profile';
+          assert.equal(fs.existsSync(path.join(compApp, 'Contents/Library/LaunchServices/com.leapterm.app.vpn-helper')), false);
+          assert.equal(fs.readFileSync(path.join(compApp, 'Contents/Info.plist'), 'utf8').includes('SMPrivilegedExecutables'), false);
+        }
+        return '';
+      },
+    });
+    assert.equal(res.status, 'uploaded-to-testflight');
+    assert.equal(embeddedProfileInPkgInput, true);
+    assert.ok(observedHelperEntitlements.includes('com.apple.security.inherit'));
+    assert.ok(observedMainEntitlements.includes('com.apple.security.app-sandbox'));
+    assert.ok(observedMainEntitlements.includes('com.apple.developer.associated-domains'));
+    assert.equal(observedMainEntitlements.includes('temporary-exception.mach-lookup.global-name'), false);
+    const codesignVerifyIdx = recordedCalls.findIndex((c) => c.cmd === 'codesign' && c.args[0] === '-v');
+    const productbuildIdx = recordedCalls.findIndex((c) => c.cmd === 'productbuild');
+    assert.ok(codesignVerifyIdx > 0 && productbuildIdx > codesignVerifyIdx);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
