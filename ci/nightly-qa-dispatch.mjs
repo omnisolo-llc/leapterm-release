@@ -1,28 +1,32 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import {
+  ALLOWED_VERIFY_TARGETS,
+  BASELINE_BUILD_NUMBER,
+  buildGhDispatchEnv,
+  buildReleaseWorkflowArgs,
+  collectRepoReleaseVersions,
+  compareSemver,
+  formatRedactedDispatchArgs,
+  githubHeaders as buildGithubHeaders,
+  isDirectScriptRun,
+  MAX_ACTIVE_RUN_AGE_MS,
+  parseSemverTag,
+  PUBLIC_RELEASE_REPO,
+  resolveGithubToken,
+  trimEnv,
+} from './dispatch-common.mjs';
 
-export const PUBLIC_RELEASE_REPO = 'omnisolo-llc/leapterm-release';
+export {
+  ALLOWED_VERIFY_TARGETS,
+  BASELINE_BUILD_NUMBER,
+  compareSemver,
+  MAX_ACTIVE_RUN_AGE_MS,
+  parseSemverTag,
+  PUBLIC_RELEASE_REPO,
+};
 export const BASELINE_VERSION = '0.1.4';
-export const BASELINE_BUILD_NUMBER = 71;
-export const MAX_ACTIVE_RUN_AGE_MS = 6 * 60 * 60 * 1000;
-export const ALLOWED_VERIFY_TARGETS = Object.freeze([
-  'all',
-  'fast',
-  'slow',
-  'linux',
-  'windows',
-  'macos',
-  'android',
-  'web',
-  'ios',
-]);
-
-function trimEnv(env, key) {
-  return String(env?.[key] ?? '').trim();
-}
 
 function parseBoolEnv(env, key, defaultValue = true) {
   const raw = trimEnv(env, key).toLowerCase();
@@ -30,39 +34,6 @@ function parseBoolEnv(env, key, defaultValue = true) {
   if (raw === 'true' || raw === '1' || raw === 'yes') return true;
   if (raw === 'false' || raw === '0' || raw === 'no') return false;
   throw new Error(`Invalid boolean input for ${key}: "${raw}"`);
-}
-
-export function parseSemverTag(rawTag) {
-  if (!rawTag || typeof rawTag !== 'string') return null;
-  const trimmed = rawTag.trim().replace(/^refs\/tags\//, '');
-  if (!trimmed || trimmed.startsWith('ci-stage/')) return null;
-  const match = trimmed.match(
-    /^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-(?:fast|slow|(?:b|build)?(\d{1,4})))?$/i,
-  );
-  if (!match) return null;
-  const parts = [Number(match[1]), Number(match[2]), Number(match[3])];
-  if (parts.some((n) => !Number.isSafeInteger(n) || n < 0)) return null;
-  const buildNumber = match[4] ? Number(match[4]) : null;
-  return {
-    version: `${parts[0]}.${parts[1]}.${parts[2]}`,
-    parts,
-    buildNumber:
-      buildNumber && Number.isSafeInteger(buildNumber) && buildNumber > 0
-        ? buildNumber
-        : null,
-  };
-}
-
-export function compareSemver(a, b) {
-  const pa = parseSemverTag(a);
-  const pb = parseSemverTag(b);
-  if (!pa && !pb) return 0;
-  if (!pa) return -1;
-  if (!pb) return 1;
-  for (let i = 0; i < 3; i += 1) {
-    if (pa.parts[i] !== pb.parts[i]) return pa.parts[i] - pb.parts[i];
-  }
-  return 0;
 }
 
 export function selectVerificationVersion(versions = [], baseline = BASELINE_VERSION) {
@@ -100,15 +71,7 @@ export function computeSourceCiCorrelationId(
 }
 
 function githubHeaders(token) {
-  const headers = {
-    Accept: 'application/vnd.github+json',
-    'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'leapterm-nightly-qa-dispatcher',
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  return headers;
+  return buildGithubHeaders(token, 'leapterm-nightly-qa-dispatcher');
 }
 
 function isRecentActiveRun(run, nowMs = Date.now()) {
@@ -150,27 +113,14 @@ export async function collectPublicQaWorkflowState({
     // Best-effort builder ref lookup.
   }
 
-  try {
-    const relRes = await fetchImpl(
-      `https://api.github.com/repos/${publicRepo}/releases?per_page=50`,
-      { headers },
-    );
-    if (relRes.ok) {
-      const releases = await relRes.json();
-      if (Array.isArray(releases)) {
-        for (const rel of releases) {
-          const parsed = parseSemverTag(String(rel?.tag_name || ''));
-          if (!parsed) continue;
-          versions.add(parsed.version);
-          if (parsed.buildNumber && parsed.buildNumber > maxBuildNumber) {
-            maxBuildNumber = parsed.buildNumber;
-          }
-        }
-      }
-    }
-  } catch {
-    // Best-effort release tag discovery.
-  }
+  maxBuildNumber = await collectRepoReleaseVersions({
+    repoSlug: publicRepo,
+    headers,
+    fetchImpl,
+    perPage: 50,
+    versions,
+    maxBuildNumber,
+  });
 
   try {
     const relRunsRes = await fetchImpl(
@@ -300,35 +250,20 @@ export function buildBuildOnlyReleaseDispatchArgs({
     throw new Error(`Invalid build_number "${buildNumber}" (expected 1-9999)`);
   }
 
-  const args = [
-    'workflow',
-    'run',
-    'release.yml',
-    '-R',
+  const args = buildReleaseWorkflowArgs({
     publicRepo,
-    '--ref',
-    'main',
-    '-f',
-    'release_route=option1',
-    '-f',
-    'build_only=true',
-    '-f',
-    `verify_target=${normalizedTarget}`,
-    '-f',
-    `version=${parsedVersion.version}`,
-    '-f',
-    `build_number=${normalizedBuild}`,
-    '-f',
-    'ios_action=skip',
-    '-f',
-    'automatic_release=false',
-    '-f',
-    'include_selfhost=false',
-    '-f',
-    'auto_promote=false',
-    '-f',
-    `run_test=${runTest ? 'true' : 'false'}`,
-  ];
+    fields: [
+      'build_only=true',
+      `verify_target=${normalizedTarget}`,
+      `version=${parsedVersion.version}`,
+      `build_number=${normalizedBuild}`,
+      'ios_action=skip',
+      'automatic_release=false',
+      'include_selfhost=false',
+      'auto_promote=false',
+      `run_test=${runTest ? 'true' : 'false'}`,
+    ],
+  });
 
   if (sourceSha) {
     if (!/^[0-9a-f]{40}$/i.test(sourceSha)) {
@@ -372,10 +307,7 @@ export async function resolveNightlyQaPlan({
     );
   }
 
-  const token =
-    trimEnv(env, 'GH_TOKEN') ||
-    trimEnv(env, 'PRIVATE_RELEASE_TOKEN') ||
-    trimEnv(env, 'GITHUB_TOKEN');
+  const token = resolveGithubToken(env);
 
   const state = await collectPublicQaWorkflowState({
     publicRepo,
@@ -447,40 +379,6 @@ export async function resolveNightlyQaPlan({
   };
 }
 
-function formatRedactedQaArgs(args = []) {
-  return args.map((arg) =>
-    String(arg).replace(/^(source_sha=)[0-9a-f]{40}$/i, '$1[redacted]'),
-  );
-}
-
-function buildQaGhEnv(env = process.env) {
-  const token =
-    trimEnv(env, 'GH_TOKEN') ||
-    trimEnv(env, 'PRIVATE_RELEASE_TOKEN') ||
-    trimEnv(env, 'GITHUB_TOKEN');
-  const minimal = {};
-  for (const key of [
-    'PATH',
-    'HOME',
-    'TMPDIR',
-    'TMP',
-    'TEMP',
-    'SYSTEMROOT',
-    'COMSPEC',
-    'USERPROFILE',
-    'LANG',
-    'LC_ALL',
-  ]) {
-    if (env?.[key] !== undefined && env[key] !== '') {
-      minimal[key] = env[key];
-    }
-  }
-  if (token) {
-    minimal.GH_TOKEN = token;
-  }
-  return minimal;
-}
-
 export async function main({
   env = process.env,
   fetchImpl = fetch,
@@ -490,7 +388,7 @@ export async function main({
   if (plan.sourceSha && trimEnv(env, 'GITHUB_ACTIONS') === 'true') {
     console.log(`::add-mask::${plan.sourceSha}`);
   }
-  const ghEnv = buildQaGhEnv(env);
+  const ghEnv = buildGhDispatchEnv(env);
   const isScheduled =
     trimEnv(env, 'GITHUB_EVENT_NAME') === 'schedule' &&
     trimEnv(env, 'FORCE_DISPATCH') !== 'true';
@@ -511,7 +409,7 @@ export async function main({
       dispatched.skippedSourceCi = true;
     } else if (plan.sourceCiArgs) {
       console.log(
-        `[nightly-qa] Source-CI mode=${plan.sourceCiMode}: gh ${formatRedactedQaArgs(plan.sourceCiArgs).join(' ')}`,
+        `[nightly-qa] Source-CI mode=${plan.sourceCiMode}: gh ${formatRedactedDispatchArgs(plan.sourceCiArgs).join(' ')}`,
       );
       if (!dryRun) {
         execFileImpl('gh', plan.sourceCiArgs, { stdio: 'inherit', env: ghEnv });
@@ -533,7 +431,7 @@ export async function main({
       dispatched.skippedBuildVerify = true;
     } else {
       console.log(
-        `[nightly-qa] Build-only multi-platform verify (${plan.verifyTarget}): gh ${formatRedactedQaArgs(plan.buildVerifyArgs).join(' ')}`,
+        `[nightly-qa] Build-only multi-platform verify (${plan.verifyTarget}): gh ${formatRedactedDispatchArgs(plan.buildVerifyArgs).join(' ')}`,
       );
       if (!dryRun) {
         execFileImpl('gh', plan.buildVerifyArgs, { stdio: 'inherit', env: ghEnv });
@@ -545,11 +443,7 @@ export async function main({
   return { ...plan, dispatched, dryRun };
 }
 
-const isDirectRun =
-  Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-
-if (isDirectRun) {
+if (isDirectScriptRun(import.meta.url)) {
   main().catch((err) => {
     console.error(
       '[nightly-qa] Fatal:',
