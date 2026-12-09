@@ -215,6 +215,23 @@ fn candidate_identity(env: &Value, target: &str, role: CandidateRole) -> bool {
                         )
                     )
             }
+            "LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR" => {
+                role == CandidateRole::Produce
+                    && value.as_str()
+                        == Some("${{ runner.temp }}/public-toolchain-cache/flutter-sdk")
+            }
+            "LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR" => {
+                role == CandidateRole::Produce
+                    && matches!(target, "android" | "${{ matrix.target }}")
+                    && value.as_str()
+                        == Some("${{ runner.temp }}/public-toolchain-cache/android-ndk")
+            }
+            "LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR" => {
+                role == CandidateRole::Produce
+                    && matches!(target, "web" | "${{ matrix.target }}")
+                    && value.as_str()
+                        == Some("${{ runner.temp }}/public-toolchain-cache/playwright-chromium")
+            }
             _ => false,
         };
         if !accepted {
@@ -671,6 +688,84 @@ fn matrix(job: &Value) -> Result<Vec<Cell>> {
     Ok(result)
 }
 
+const PINNED_ACTIONS_CACHE_SHA: &str = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+
+/// Closed fail-closed allowlist predicate for caching strictly public upstream
+/// toolchains (`flutter-sdk`, `android-ndk`, `playwright-chromium`) with exact
+/// version-or-hash keys and zero `restore-keys`. Never permits proprietary
+/// repos, Cargo, sccache, pub-cache, FreeRDP, or Windows SDK caches.
+pub fn reviewed_public_toolchain_cache(
+    workflow: &str,
+    job: &str,
+    definition: &Value,
+    step: &Value,
+    action_name: &str,
+    action_pin: &str,
+) -> Option<&'static str> {
+    if action_name != "actions/cache" || action_pin != PINNED_ACTIONS_CACHE_SHA {
+        return None;
+    }
+    if !definition["env"].is_null()
+        || !definition["defaults"].is_null()
+        || !definition["container"].is_null()
+        || !definition["services"].is_null()
+    {
+        return None;
+    }
+    if !closed_fields(step, &["uses", "with"], &["id", "name", "if"]) {
+        return None;
+    }
+    let with = step["with"].as_object()?;
+    if with.len() != 2 || with.contains_key("restore-keys") {
+        return None;
+    }
+    let path = with.get("path").and_then(Value::as_str)?;
+    let key = with.get("key").and_then(Value::as_str)?;
+    let kind = match path {
+        "${{ runner.temp }}/public-toolchain-cache/flutter-sdk" => "flutter-sdk",
+        "${{ runner.temp }}/public-toolchain-cache/android-ndk" => "android-ndk",
+        "${{ runner.temp }}/public-toolchain-cache/playwright-chromium" => "playwright-chromium",
+        _ => return None,
+    };
+    let allowed = matches!(
+        (workflow, job, kind),
+        (
+            "release.yml",
+            "linux_track"
+                | "windows_track"
+                | "macos_track"
+                | "android_track"
+                | "web_track"
+                | "ios_track"
+                | "verify",
+            "flutter-sdk",
+        ) | ("release.yml", "android_track" | "verify", "android-ndk")
+            | ("release.yml", "web_track" | "verify", "playwright-chromium")
+            | (
+                "nightly-testflight.yml",
+                "source_ci_gate",
+                "flutter-sdk" | "playwright-chromium"
+            )
+    );
+    if !allowed {
+        return None;
+    }
+    let prefix = format!("public-toolchain-v1-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{kind}-");
+    let suffix = key.strip_prefix(&prefix)?;
+    if suffix.is_empty()
+        || suffix.len() > 128
+        || !suffix.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'
+            )
+        })
+    {
+        return None;
+    }
+    Some(kind)
+}
+
 #[derive(Default)]
 struct Audit {
     findings: BTreeSet<(String, String, &'static str)>,
@@ -678,6 +773,7 @@ struct Audit {
     active: BTreeSet<PathBuf>,
     action_active: BTreeSet<PathBuf>,
     public_candidate_exchanges: BTreeSet<(String, String, &'static str)>,
+    public_toolchain_caches: BTreeSet<(String, String, &'static str)>,
     documents: usize,
 }
 impl Audit {
@@ -759,6 +855,15 @@ impl Audit {
                     reviewed_public_candidate_exchange(workflow, job, definition, step)
             {
                 self.public_candidate_exchanges
+                    .insert((workflow.into(), job.into(), kind));
+                return;
+            }
+            if direct
+                && self.action_active.is_empty()
+                && let Some(kind) =
+                    reviewed_public_toolchain_cache(workflow, job, definition, step, name, pin)
+            {
+                self.public_toolchain_caches
                     .insert((workflow.into(), job.into(), kind));
                 return;
             }
@@ -859,6 +964,28 @@ impl Audit {
                 ] {
                     if self
                         .public_candidate_exchanges
+                        .contains(&(name.into(), job.into(), kind))
+                    {
+                        self.finding(name, job, "actions_storage_forbidden");
+                    }
+                }
+                for (job, kind) in [
+                    ("verify", "flutter-sdk"),
+                    ("verify", "android-ndk"),
+                    ("verify", "playwright-chromium"),
+                    ("linux_track", "flutter-sdk"),
+                    ("windows_track", "flutter-sdk"),
+                    ("macos_track", "flutter-sdk"),
+                    ("android_track", "flutter-sdk"),
+                    ("android_track", "android-ndk"),
+                    ("web_track", "flutter-sdk"),
+                    ("web_track", "playwright-chromium"),
+                    ("ios_track", "flutter-sdk"),
+                    ("source_ci_gate", "flutter-sdk"),
+                    ("source_ci_gate", "playwright-chromium"),
+                ] {
+                    if self
+                        .public_toolchain_caches
                         .contains(&(name.into(), job.into(), kind))
                     {
                         self.finding(name, job, "actions_storage_forbidden");
@@ -966,7 +1093,8 @@ impl Audit {
     fn report(self) -> Value {
         json!({"schema":1,"repository":REPOSITORY,"runners":RUNNERS,
             "findings":self.findings.into_iter().map(|(workflow,job,code)|json!({"workflow":workflow,"job":job,"code":code})).collect::<Vec<_>>(),
-            "public_candidate_exchanges": self.public_candidate_exchanges.into_iter().map(|(workflow,job,kind)|json!({"workflow":workflow,"job":job,"kind":kind})).collect::<Vec<_>>()})
+            "public_candidate_exchanges": self.public_candidate_exchanges.into_iter().map(|(workflow,job,kind)|json!({"workflow":workflow,"job":job,"kind":kind})).collect::<Vec<_>>(),
+            "public_toolchain_caches": self.public_toolchain_caches.into_iter().map(|(workflow,job,kind)|json!({"workflow":workflow,"job":job,"kind":kind})).collect::<Vec<_>>()})
     }
 }
 

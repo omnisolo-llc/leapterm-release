@@ -26,6 +26,25 @@ export const REQUIRED_PRE_RELEASE_CI_STAGES = Object.freeze([
   'packaging',
   'agent-lifecycle',
 ]);
+export const REQUIRED_PRE_RELEASE_CI_CELLS = Object.freeze([
+  'source',
+  'security',
+  'rust (1/2)',
+  'rust (2/2)',
+  'flutter-vm (1/3)',
+  'flutter-vm (2/3)',
+  'flutter-vm (3/3)',
+  'flutter-browser',
+  'account',
+  'vault',
+  'worker',
+  'web (1/2)',
+  'web (2/2)',
+  'mcp',
+  'relay',
+  'packaging',
+  'agent-lifecycle',
+]);
 export const GATE_MARKER_PREFIX = 'NIGHTLY_CI_GATE_VERIFIED=';
 
 function trimEnv(env, key) {
@@ -529,6 +548,7 @@ export function buildNightlyDispatchArgs({
   version,
   buildNumber,
   sourceSha = '',
+  verifiedPreReleaseCi = false,
 } = {}) {
   const normalizedTarget = String(target || 'all').trim().toLowerCase();
   if (!ALLOWED_SCHEDULED_TARGETS.includes(normalizedTarget)) {
@@ -581,6 +601,14 @@ export function buildNightlyDispatchArgs({
       throw new Error(`Invalid explicit source_sha "${sourceSha}"`);
     }
     args.push('-f', `source_sha=${sourceSha.toLowerCase()}`);
+  }
+  if (verifiedPreReleaseCi) {
+    if (!sourceSha) {
+      throw new Error(
+        'verified_pre_release_ci requires an explicit 40-hex source_sha',
+      );
+    }
+    args.push('-f', 'verified_pre_release_ci=true');
   }
 
   return args;
@@ -654,7 +682,7 @@ export async function checkPriorVerifiedNightlyGate({
     );
     for (const run of candidates.slice(0, 10)) {
       const jobsRes = await fetchImpl(
-        `https://api.github.com/repos/${publicRepo}/actions/runs/${run.id}/jobs?per_page=50`,
+        `https://api.github.com/repos/${publicRepo}/actions/runs/${run.id}/jobs?per_page=100`,
         { headers },
       );
       if (!jobsRes.ok) continue;
@@ -666,11 +694,15 @@ export async function checkPriorVerifiedNightlyGate({
           jobByName.set(String(job.name), job);
         }
       }
-      const allStagesPassed = REQUIRED_PRE_RELEASE_CI_STAGES.every((stage) => {
+      const allShardedCellsPassed = REQUIRED_PRE_RELEASE_CI_CELLS.every((label) => {
+        const job = jobByName.get(`Pre-release CI (${label})`);
+        return job && job.conclusion === 'success';
+      });
+      const allLegacyStagesPassed = REQUIRED_PRE_RELEASE_CI_STAGES.every((stage) => {
         const job = jobByName.get(`Pre-release CI (${stage})`);
         return job && job.conclusion === 'success';
       });
-      if (!allStagesPassed) {
+      if (!allShardedCellsPassed && !allLegacyStagesPassed) {
         continue;
       }
       const dispatchJob = jobByName.get('Dispatch Nightly & Twice-Daily Release');
@@ -869,6 +901,7 @@ export async function main({
   if (trimEnv(env, 'REQUIRE_SOURCE_CI_GATE') === 'true') {
     gate = verifyPreReleaseGate({ env, plan });
     plan.sourceSha = gate.sourceSha;
+    plan.verifiedPreReleaseCi = true;
     console.log(`${GATE_MARKER_PREFIX}${gate.gateFingerprint}`);
     if (gate.reusedRunId) {
       console.log(

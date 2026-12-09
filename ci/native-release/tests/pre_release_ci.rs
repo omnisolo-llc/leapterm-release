@@ -146,6 +146,43 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
 
     env.insert("PRE_RELEASE_CI_STAGE".into(), "unknown-stage".into());
     assert!(build_stage_request(&env).is_err());
+
+    // Approved shard configurations pass; unapproved or out-of-range shards fail closed.
+    for (stage, idx, count) in [
+        ("flutter-vm", "0", "3"),
+        ("flutter-vm", "2", "3"),
+        ("rust", "1", "2"),
+        ("web", "0", "2"),
+        ("source", "0", "1"),
+    ] {
+        let mut sharded = valid_nightly_env("schedule");
+        sharded.insert("PRE_RELEASE_CI_STAGE".into(), stage.into());
+        sharded.insert("PRE_RELEASE_CI_SHARD_INDEX".into(), idx.into());
+        sharded.insert("PRE_RELEASE_CI_SHARD_COUNT".into(), count.into());
+        sharded.insert("RESOLVED_SOURCE_SHA".into(), "a".repeat(40));
+        sharded.insert("SOURCE_CI_CATALOG_SHA256".into(), "e".repeat(64));
+        let (req, _) = build_stage_request(&sharded).unwrap();
+        assert_eq!(req.shard_index, idx.parse::<u16>().unwrap());
+        assert_eq!(req.shard_count, count.parse::<u16>().unwrap());
+    }
+    for (stage, idx, count) in [
+        ("source", "0", "2"),
+        ("rust", "2", "2"),
+        ("rust", "0", "3"),
+        ("flutter-vm", "3", "3"),
+        ("web", "0", "0"),
+    ] {
+        let mut bad = valid_nightly_env("schedule");
+        bad.insert("PRE_RELEASE_CI_STAGE".into(), stage.into());
+        bad.insert("PRE_RELEASE_CI_SHARD_INDEX".into(), idx.into());
+        bad.insert("PRE_RELEASE_CI_SHARD_COUNT".into(), count.into());
+        bad.insert("RESOLVED_SOURCE_SHA".into(), "a".repeat(40));
+        bad.insert("SOURCE_CI_CATALOG_SHA256".into(), "e".repeat(64));
+        assert!(
+            build_stage_request(&bad).is_err(),
+            "expected rejection for {stage} {idx}/{count}"
+        );
+    }
 }
 
 #[test]
@@ -291,24 +328,96 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 13 CI_STAGES are wired into source_ci_gate matrix.
-    let stages: BTreeSet<&str> = parsed["jobs"]["source_ci_gate"]["strategy"]["matrix"]["stage"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
+    // Verify all 17 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(17));
+    let include = strategy["matrix"]["include"].as_sequence().unwrap();
+    assert_eq!(include.len(), 17);
+    let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
+        std::collections::BTreeMap::new();
+    let mut scopes = BTreeSet::new();
+    for cell in include {
+        let stage = cell["stage"].as_str().unwrap();
+        let shard_index = cell["shard_index"].as_u64().unwrap() as u16;
+        let shard_count = cell["shard_count"].as_u64().unwrap() as u16;
+        let scope = cell["scope"].as_str().unwrap();
+        assert!(
+            leap_release_launcher::ci_request::valid_shard_spec(stage, shard_index, shard_count),
+            "invalid shard spec in nightly-testflight.yml: {stage} {shard_index}/{shard_count}"
+        );
+        assert!(
+            scopes.insert(scope),
+            "duplicate nightly diagnostic scope {scope}"
+        );
+        let entry = stage_shards
+            .entry(stage)
+            .or_insert_with(|| (shard_count, BTreeSet::new()));
+        assert_eq!(entry.0, shard_count);
+        assert!(entry.1.insert(shard_index));
+    }
+    let stages: BTreeSet<&str> = stage_shards.keys().copied().collect();
     let expected: BTreeSet<&str> = CI_STAGES.into_iter().collect();
     assert_eq!(stages, expected);
+    for (stage, (count, indices)) in &stage_shards {
+        assert_eq!(
+            indices.len(),
+            *count as usize,
+            "incomplete shard partition for {stage}"
+        );
+    }
+    assert_eq!(stage_shards["flutter-vm"].0, 3);
+    assert_eq!(stage_shards["rust"].0, 2);
+    assert_eq!(stage_shards["web"].0, 2);
 
-    // Verify source_ci_gate retains encrypted diagnostics privately on failure.
+    // Verify source_ci_gate conditional public toolchain caches (exact keys, zero restore-keys) and diagnostic retention.
     let gate_steps = parsed["jobs"]["source_ci_gate"]["steps"]
         .as_sequence()
         .unwrap();
+    let flutter_cache = gate_steps
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Restore public Flutter SDK cache"))
+        .expect("missing Flutter SDK cache step in nightly-testflight.yml");
+    assert_eq!(
+        flutter_cache["uses"].as_str(),
+        Some("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
+    );
+    assert!(flutter_cache["with"]["restore-keys"].is_null());
+    assert_eq!(
+        flutter_cache["with"]["path"].as_str(),
+        Some("${{ runner.temp }}/public-toolchain-cache/flutter-sdk")
+    );
+    let flutter_if = flutter_cache["if"].as_str().unwrap();
+    assert!(flutter_if.contains("matrix.stage != 'security'"));
+    assert!(flutter_if.contains("matrix.stage != 'packaging'"));
+    assert!(flutter_if.contains("matrix.stage == 'rust' && matrix.shard_index == 1"));
+
+    let pw_cache = gate_steps
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Restore public Playwright Chromium cache"))
+        .expect("missing Playwright Chromium cache step in nightly-testflight.yml");
+    assert!(pw_cache["with"]["restore-keys"].is_null());
+    assert_eq!(
+        pw_cache["with"]["path"].as_str(),
+        Some("${{ runner.temp }}/public-toolchain-cache/playwright-chromium")
+    );
+    let pw_if = pw_cache["if"].as_str().unwrap();
+    assert!(pw_if.contains("matrix.stage == 'web'"));
+    assert!(pw_if.contains("matrix.stage == 'flutter-browser'"));
+    assert!(!pw_if.contains("matrix.stage == 'worker'"));
+
+    let ci_step = gate_steps
+        .iter()
+        .find(|s| s["run"].as_str() == Some("bash ci/native-release/run.sh pre-release-ci"))
+        .unwrap();
     assert!(
-        gate_steps
-            .iter()
-            .any(|s| s["run"].as_str() == Some("bash ci/native-release/run.sh pre-release-ci"))
+        ci_step["env"]["LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR"]
+            .as_str()
+            .is_some_and(|v| v.contains("public-toolchain-cache/flutter-sdk"))
+    );
+    assert!(
+        ci_step["env"]["LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR"]
+            .as_str()
+            .is_some_and(|v| v.contains("public-toolchain-cache/playwright-chromium"))
     );
     assert!(gate_steps.iter().any(|s| {
         s["run"].as_str() == Some("bash ci/native-release/run.sh retain-nightly-diagnostics")

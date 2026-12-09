@@ -112,6 +112,7 @@ fn acquire_private_main_source(
     requested_sha: &str,
     builder_sha: &str,
     resolve_predecessor: bool,
+    full_history: bool,
 ) -> Result<(String, Option<String>)> {
     let (key_data, hosts) = validate_checkout_credentials(env)?;
     let key = root.join("identity");
@@ -150,20 +151,22 @@ fn acquire_private_main_source(
         ] {
             source::git(src, &args, &acquisition)?;
         }
-        source::git(
+        let explicit_predecessor = resolve_predecessor
+            && env
+                .get("SOURCE_CI_AGENT_PREDECESSOR_SHA")
+                .is_some_and(|v| !v.trim().is_empty());
+        let need_full = full_history
+            || explicit_predecessor
+            || (resolve_predecessor && !requested_sha.is_empty());
+        let min_depth = if resolve_predecessor { 2 } else { 1 };
+        let resolved = launch::fetch_reviewed_branch(
             src,
-            &[
-                "-c".into(),
-                "protocol.ssh.allow=always".into(),
-                "fetch".into(),
-                "--quiet".into(),
-                "--no-tags".into(),
-                "origin".into(),
-                "+refs/heads/main:refs/remotes/origin/reviewed".into(),
-            ],
+            "main",
+            requested_sha,
+            need_full,
+            min_depth,
             &acquisition,
         )?;
-        let resolved = source::resolve_revision(src, requested_sha, &acquisition)?;
         let predecessor = if resolve_predecessor {
             let configured = env
                 .get("SOURCE_CI_AGENT_PREDECESSOR_SHA")
@@ -300,8 +303,15 @@ pub fn resolve_nightly_source(env: &Environment) -> Result<()> {
 
     let result = (|| {
         println!("Native pre-release CI phase: private-checkout");
-        let (source_sha, predecessor) =
-            acquire_private_main_source(env, &root, &src, &requested, &builder_sha, true)?;
+        let (source_sha, predecessor) = acquire_private_main_source(
+            env,
+            &root,
+            &src,
+            &requested,
+            &builder_sha,
+            true,
+            !requested.is_empty(),
+        )?;
         let predecessor_sha =
             predecessor.ok_or("Predecessor commit missing for agent-lifecycle stage")?;
         let parent = strip_checkout_credentials(env);
@@ -368,6 +378,29 @@ pub fn build_stage_request(env: &Environment) -> Result<(SourceCiRequest, String
     if !CI_STAGES.contains(&stage) {
         return Err("Unsupported pre-release CI stage");
     }
+    let shard_index = match env
+        .get("PRE_RELEASE_CI_SHARD_INDEX")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u16>()
+            .map_err(|_| "Invalid pre-release CI shard index")?,
+        None => 0,
+    };
+    let shard_count = match env
+        .get("PRE_RELEASE_CI_SHARD_COUNT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u16>()
+            .map_err(|_| "Invalid pre-release CI shard count")?,
+        None => 1,
+    };
+    if !crate::ci_request::valid_shard_spec(stage, shard_index, shard_count) {
+        return Err("Unsupported pre-release CI shard configuration");
+    }
     let source_sha = required(env, "RESOLVED_SOURCE_SHA")?;
     let catalog_sha256 = required(env, "SOURCE_CI_CATALOG_SHA256")?;
     if !valid_sha(source_sha) || !source_api::hash(catalog_sha256) {
@@ -384,8 +417,8 @@ pub fn build_stage_request(env: &Environment) -> Result<(SourceCiRequest, String
         },
         source_ref: "refs/heads/main".into(),
         stage: stage.into(),
-        shard_index: 0,
-        shard_count: 1,
+        shard_index,
+        shard_count,
     };
     SourceCiRequest::parse(&serde_json::to_value(&request).map_err(|_| "Invalid CI request")?)?;
     Ok((request, catalog_sha256.into()))
@@ -434,9 +467,12 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
 
     let result = (|| {
         println!(
-            "Native pre-release CI phase: private-checkout (stage={})",
-            request.stage
+            "Native pre-release CI phase: private-checkout (stage={} shard={}/{})",
+            request.stage,
+            request.shard_index + 1,
+            request.shard_count
         );
+        let full_history = matches!(request.stage.as_str(), "security" | "agent-lifecycle");
         let (acquired, _) = acquire_private_main_source(
             env,
             &root,
@@ -444,6 +480,7 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
             &request.identity.source_sha,
             &request.identity.builder_sha,
             false,
+            full_history,
         )?;
         if acquired != request.identity.source_sha {
             return Err("Pre-release CI resolved SHA mismatch");
@@ -527,68 +564,23 @@ pub fn retain_nightly_diagnostics(env: &Environment) -> Result<()> {
     }
     guards::open_regular(&sealed, 32 * 1024 * 1024)?;
 
-    let builder_sha = required(env, "GITHUB_SHA")?.to_owned();
-    let (_scratch, root, src) = create_private_scratch(env, "native-nightly-diag-")?;
-    let mut bootstrap = launch::private_file(&root.join("bootstrap.log"), b"")?;
-    launch::private_file(&root.join("task.log"), b"")?;
-
-    let (acquired, _) =
-        acquire_private_main_source(env, &root, &src, source_sha, &builder_sha, false)?;
-    if acquired != source_sha {
-        return Err("Diagnostic retention source SHA mismatch");
-    }
-    let parent = strip_checkout_credentials(env);
-    let (binary, build_env) =
-        launch::build_release_cli(&src, &root, &parent, source_sha, true, &mut bootstrap)?;
-    let mut storage_env = clean_environment(&parent);
-    for name in [
-        "GITHUB_ACTIONS",
-        "GITHUB_EVENT_NAME",
-        "GITHUB_REF",
-        "GITHUB_REPOSITORY",
-        "GITHUB_WORKFLOW_REF",
-        "GITHUB_SHA",
-        "GITHUB_RUN_ID",
-        "GITHUB_RUN_ATTEMPT",
-        "SOURCE_REPOSITORY",
-        "SOURCE_BRANCH",
-        "RESOLVED_SOURCE_SHA",
-        "RUNNER_TEMP",
-        "STORAGE_CONFIG",
-    ] {
-        storage_env.insert(name.into(), required(env, name)?.into());
-    }
-    for key in ["HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME"] {
-        if let Some(value) = build_env.get(key) {
-            storage_env.insert(key.into(), value.clone());
-        }
-    }
-    storage_env.insert("PUBLIC_BUILDER_SHA".into(), builder_sha);
-    storage_env.insert(
-        "LEAP_RELEASE_SOURCE_ROOT".into(),
-        src.to_string_lossy().into_owned(),
-    );
-    storage_env.insert("RELEASE_STORAGE_KIND".into(), "nightly-ci".into());
-    storage_env.insert("RELEASE_ARTIFACT_KIND".into(), "diagnostics".into());
-    storage_env.insert("RELEASE_ARTIFACT_SCOPE".into(), scope.into());
-
-    process::run(
-        &binary,
-        &[
-            "helper".into(),
-            "artifacts".into(),
-            "retain-build-artifacts".into(),
-            "--input".into(),
-            sealed.to_string_lossy().into_owned(),
-            "--kind".into(),
-            "diagnostics".into(),
-            "--scope".into(),
-            scope.into(),
-        ],
-        &root,
-        &storage_env,
-        Duration::from_secs(600),
-        Some(&mut bootstrap),
+    let storage_config = required(env, "STORAGE_CONFIG")?;
+    let identity = serde_json::json!({
+        "source_repository": required(env, "SOURCE_REPOSITORY")?,
+        "source_sha": source_sha,
+        "builder_repository": BUILDER_REPOSITORY,
+        "builder_sha": required(env, "GITHUB_SHA")?,
+        "run_id": required(env, "GITHUB_RUN_ID")?,
+        "attempt": required(env, "GITHUB_RUN_ATTEMPT")?,
+    });
+    crate::direct_storage::retain_diagnostics(
+        env,
+        &runner,
+        &sealed,
+        &identity,
+        "nightly-ci",
+        scope,
+        storage_config,
     )?;
     println!("Encrypted pre-release CI diagnostic retained privately.");
     Ok(())

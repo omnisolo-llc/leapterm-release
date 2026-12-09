@@ -232,6 +232,24 @@ export function expectedFilesForArch(version, arch) {
   };
 }
 
+export async function runWithConcurrency(items, concurrency, worker) {
+  const list = Array.from(items);
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, list.length));
+  const results = new Array(list.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const current = nextIndex;
+      if (current >= list.length) break;
+      nextIndex += 1;
+      results[current] = await worker(list[current], current);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export async function stageCandidate({ dir, version, platform, runId, storage }) {
   if (!SEMVER_RE.test(version)) throw new Error(`Invalid version: ${version}`);
   if (!RUN_ID_RE.test(String(runId))) throw new Error(`Invalid run ID: ${runId}`);
@@ -265,9 +283,9 @@ export async function stageCandidate({ dir, version, platform, runId, storage })
   if (storage?.backend === 'github-release-assets') {
     const tag = `agent-repo-stage-${runId}-${platform}`;
     const ensured = await ensureDraftRelease(storage, tag, `Staged candidate ${platform} v${version}`);
-    for (const { name, bytes } of payloads) {
+    await runWithConcurrency(payloads, 4, async ({ name, bytes }) => {
       await uploadDraftAsset(ensured.stage, ensured.release, name, bytes, 'application/octet-stream');
-    }
+    });
     await uploadDraftAsset(ensured.stage, ensured.release, 'manifest.json', manifestBuf, 'application/json');
     return manifest;
   }
@@ -276,12 +294,12 @@ export async function stageCandidate({ dir, version, platform, runId, storage })
     throw new Error('STORAGE_CONFIG.S3_PRIVATE_BUCKET is required for staging');
   }
   const prefix = `staging/leap-agent/${runId}/${platform}`;
-  for (const { name, bytes } of payloads) {
+  await runWithConcurrency(payloads, 4, async ({ name, bytes }) => {
     await s3PutObject(storage, storage.privateBucket, `${prefix}/${name}`, bytes, {
       contentType: 'application/octet-stream',
       cacheControl: 'no-store',
     });
-  }
+  });
   await s3PutObject(storage, storage.privateBucket, `${prefix}/manifest.json`, manifestBuf, {
     contentType: 'application/json; charset=utf-8',
     cacheControl: 'no-store',
@@ -628,14 +646,15 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
 
   const gpgPath = path.join(outputDir, 'gpg.key');
   phase1Keys.push(
-    { filePath: gpgPath, key: 'leap-agent/linux/gpg', contentType: 'application/pgp-keys', cacheControl: 'public, max-age=3600' },
-    { filePath: gpgPath, key: 'leap-agent/gpg.key', contentType: 'application/pgp-keys', cacheControl: 'public, max-age=3600' },
+    { phase: 1, filePath: gpgPath, key: 'leap-agent/linux/gpg', contentType: 'application/pgp-keys', cacheControl: 'public, max-age=3600' },
+    { phase: 1, filePath: gpgPath, key: 'leap-agent/gpg.key', contentType: 'application/pgp-keys', cacheControl: 'public, max-age=3600' },
   );
 
   for (const item of listFilesRecursive(path.join(outputDir, 'apt'))) {
     const key = `leap-agent/apt/${item.relPath}`;
     if (item.relPath.startsWith('pool/')) {
       phase2Blobs.push({
+        phase: 2,
         filePath: item.fullPath,
         key,
         contentType: 'application/vnd.debian.binary-package',
@@ -647,6 +666,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
       item.relPath === 'dists/stable/InRelease'
     ) {
       phase4Manifests.push({
+        phase: 4,
         filePath: item.fullPath,
         key,
         contentType: item.relPath === 'dists/stable/Release'
@@ -656,6 +676,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
       });
     } else {
       phase3Indexes.push({
+        phase: 3,
         filePath: item.fullPath,
         key,
         contentType: item.relPath.endsWith('.gz') ? 'application/gzip' : 'text/plain; charset=utf-8',
@@ -668,6 +689,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
     const key = `leap-agent/rpm/${item.relPath}`;
     if (item.relPath.endsWith('.rpm')) {
       phase2Blobs.push({
+        phase: 2,
         filePath: item.fullPath,
         key,
         contentType: 'application/x-rpm',
@@ -675,6 +697,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
       });
     } else if (item.relPath === 'repodata/repomd.xml' || item.relPath === 'repodata/repomd.xml.asc') {
       phase4Manifests.push({
+        phase: 4,
         filePath: item.fullPath,
         key,
         contentType: item.relPath.endsWith('.xml')
@@ -684,6 +707,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
       });
     } else {
       phase3Indexes.push({
+        phase: 3,
         filePath: item.fullPath,
         key,
         contentType: item.relPath.endsWith('.gz') ? 'application/gzip' : 'application/octet-stream',
@@ -698,6 +722,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
       const fullPath = path.join(packagesDir, fileName);
       if (fs.existsSync(fullPath)) {
         phase2Blobs.push({
+          phase: 2,
           filePath: fullPath,
           key: `leap-agent/releases/v${version}/${fileName}`,
           contentType: fileName.endsWith('.deb')
@@ -712,6 +737,7 @@ export function buildR2UploadPlan({ outputDir, packagesDir, version, arches }) {
   }
 
   phase4Manifests.push({
+    phase: 4,
     filePath: path.join(outputDir, 'release.json'),
     key: 'leap-agent/release.json',
     contentType: 'application/json; charset=utf-8',
@@ -728,10 +754,9 @@ function assertValidCandidateFileName(fileName) {
 }
 
 export async function fetchStagedCandidates({ archList, version, runId, stageBackend, resolvedPackagesDir }) {
-  const draftReleaseIds = [];
   if (stageBackend?.backend === 'github-release-assets') {
     const verifiedStage = await ensurePrivateGitHubRepo(stageBackend);
-    for (const arch of archList) {
+    const archRecords = await runWithConcurrency(archList, 4, async (arch) => {
       const info = ARCH_TO_PLATFORM[arch];
       const tag = `agent-repo-stage-${runId}-${info.platform}`;
       const release = await findDraftRelease(verifiedStage, tag);
@@ -743,23 +768,27 @@ export async function fetchStagedCandidates({ archList, version, runId, stageBac
       if (manifest.version !== version || manifest.platform !== info.platform) {
         throw new Error(`Staged manifest mismatch for ${info.platform}`);
       }
-      for (const [fileName, meta] of Object.entries(manifest.files || {})) {
+      const fileEntries = Object.entries(manifest.files || {}).map(([fileName, meta]) => {
         assertValidCandidateFileName(fileName);
-        const bytes = await downloadDraftAsset(verifiedStage, release, fileName);
-        if (bytes.length !== meta.size || sha256Hex(bytes) !== meta.sha256) {
-          throw new Error(`SHA-256 verification failed for staged candidate ${fileName}`);
-        }
-        fs.writeFileSync(path.join(resolvedPackagesDir, fileName), bytes);
+        return { release, fileName, meta };
+      });
+      return { draftRelease: { stage: verifiedStage, id: release.id }, fileEntries };
+    });
+    const downloads = archRecords.flatMap(r => r.fileEntries);
+    await runWithConcurrency(downloads, 5, async ({ release, fileName, meta }) => {
+      const bytes = await downloadDraftAsset(verifiedStage, release, fileName);
+      if (bytes.length !== meta.size || sha256Hex(bytes) !== meta.sha256) {
+        throw new Error(`SHA-256 verification failed for staged candidate ${fileName}`);
       }
-      draftReleaseIds.push({ stage: verifiedStage, id: release.id });
-    }
-    return { draftReleaseIds };
+      fs.writeFileSync(path.join(resolvedPackagesDir, fileName), bytes);
+    });
+    return { draftReleaseIds: archRecords.map(r => r.draftRelease) };
   }
 
   if (!stageBackend?.privateBucket) {
     throw new Error('STORAGE_CONFIG.S3_PRIVATE_BUCKET is required to download staged candidates');
   }
-  for (const arch of archList) {
+  const archRecords = await runWithConcurrency(archList, 4, async (arch) => {
     const info = ARCH_TO_PLATFORM[arch];
     const prefix = `staging/leap-agent/${runId}/${info.platform}`;
     const manifestRaw = await s3GetObject(stageBackend, stageBackend.privateBucket, `${prefix}/manifest.json`);
@@ -767,34 +796,79 @@ export async function fetchStagedCandidates({ archList, version, runId, stageBac
     if (manifest.version !== version || manifest.platform !== info.platform) {
       throw new Error(`Staged manifest mismatch for ${info.platform}`);
     }
-    for (const [fileName, meta] of Object.entries(manifest.files || {})) {
+    return Object.entries(manifest.files || {}).map(([fileName, meta]) => {
       assertValidCandidateFileName(fileName);
-      const bytes = await s3GetObject(stageBackend, stageBackend.privateBucket, `${prefix}/${fileName}`);
-      if (bytes.length !== meta.size || sha256Hex(bytes) !== meta.sha256) {
-        throw new Error(`SHA-256 verification failed for staged candidate ${fileName}`);
-      }
-      fs.writeFileSync(path.join(resolvedPackagesDir, fileName), bytes);
+      return { prefix, fileName, meta };
+    });
+  });
+  const downloads = archRecords.flat();
+  await runWithConcurrency(downloads, 5, async ({ prefix, fileName, meta }) => {
+    const bytes = await s3GetObject(stageBackend, stageBackend.privateBucket, `${prefix}/${fileName}`);
+    if (bytes.length !== meta.size || sha256Hex(bytes) !== meta.sha256) {
+      throw new Error(`SHA-256 verification failed for staged candidate ${fileName}`);
     }
-  }
-  return { draftReleaseIds };
+    fs.writeFileSync(path.join(resolvedPackagesDir, fileName), bytes);
+  });
+  return { draftReleaseIds: [] };
 }
 
-async function uploadPlanToR2({ plan, writer }) {
+function classifyR2UploadPhase(item) {
+  if (Number.isInteger(item?.phase) && item.phase >= 1 && item.phase <= 4) {
+    return item.phase;
+  }
+  const key = String(item?.key || '');
+  if (key === 'leap-agent/linux/gpg' || key === 'leap-agent/gpg.key') {
+    return 1;
+  }
+  if (
+    key.startsWith('leap-agent/apt/pool/') ||
+    key.startsWith('leap-agent/releases/') ||
+    (key.startsWith('leap-agent/rpm/') && key.endsWith('.rpm'))
+  ) {
+    return 2;
+  }
+  if (
+    key === 'leap-agent/apt/dists/stable/Release' ||
+    key === 'leap-agent/apt/dists/stable/Release.gpg' ||
+    key === 'leap-agent/apt/dists/stable/InRelease' ||
+    key === 'leap-agent/rpm/repodata/repomd.xml' ||
+    key === 'leap-agent/rpm/repodata/repomd.xml.asc' ||
+    key === 'leap-agent/release.json'
+  ) {
+    return 4;
+  }
+  return 3;
+}
+
+async function uploadPlanToR2({ plan, writer, concurrency = 6 }) {
+  const byPhase = new Map([
+    [1, []],
+    [2, []],
+    [3, []],
+    [4, []],
+  ]);
   for (const item of plan) {
-    const bytes = fs.readFileSync(item.filePath);
-    if (writer.backend === 'cloudflare-r2-api') {
-      await r2ApiPutObject(writer, item.key, bytes, {
-        contentType: item.contentType,
-        cacheControl: item.cacheControl,
-      });
-    } else if (writer.publicBucket) {
-      await s3PutObject(writer, writer.publicBucket, item.key, bytes, {
-        contentType: item.contentType,
-        cacheControl: item.cacheControl,
-      });
-    } else {
-      throw new Error('STORAGE_CONFIG.S3_BUCKET is required for public repository upload');
-    }
+    byPhase.get(classifyR2UploadPhase(item)).push(item);
+  }
+  for (const phase of [1, 2, 3, 4]) {
+    const phaseItems = byPhase.get(phase);
+    if (!phaseItems || phaseItems.length === 0) continue;
+    await runWithConcurrency(phaseItems, concurrency, async (item) => {
+      const bytes = fs.readFileSync(item.filePath);
+      if (writer.backend === 'cloudflare-r2-api') {
+        await r2ApiPutObject(writer, item.key, bytes, {
+          contentType: item.contentType,
+          cacheControl: item.cacheControl,
+        });
+      } else if (writer.publicBucket) {
+        await s3PutObject(writer, writer.publicBucket, item.key, bytes, {
+          contentType: item.contentType,
+          cacheControl: item.cacheControl,
+        });
+      } else {
+        throw new Error('STORAGE_CONFIG.S3_BUCKET is required for public repository upload');
+      }
+    });
   }
 }
 
@@ -815,15 +889,16 @@ export async function deliverSignedPlan({
   const publicDownloadBase =
     publishBackend?.publicDownloadBase || stageBackend?.publicDownloadBase || '';
   if (!dryRun) {
-    let signedBundleRecord = null;
-    let signedBundleReleaseTag = '';
-    if (stageBackend?.backend === 'github-release-assets' && RUN_ID_RE.test(String(runId))) {
+    const preserveFallbackDraft = async () => {
+      if (stageBackend?.backend !== 'github-release-assets' || !RUN_ID_RE.test(String(runId))) {
+        return '';
+      }
       const bundleName = `signed-agent-repo-v${version}-${runId}.tar.gz`;
       const bundlePath = path.join(workDir, bundleName);
       archiveSignedRepoPlan({ bundlePath, workDir, plan });
       const bundleBytes = fs.readFileSync(bundlePath);
       const bundleSha = `${sha256Hex(bundleBytes)}  ${bundleName}\n`;
-      signedBundleReleaseTag = `agent-repo-signed-${runId}`;
+      const signedBundleReleaseTag = `agent-repo-signed-${runId}`;
       const ensuredSigned = await ensureDraftRelease(
         stageBackend,
         signedBundleReleaseTag,
@@ -837,10 +912,11 @@ export async function deliverSignedPlan({
         Buffer.from(bundleSha, 'utf8'),
         'text/plain; charset=utf-8',
       );
-      signedBundleRecord = { stage: ensuredSigned.stage, id: ensuredSigned.release.id };
-    }
+      return signedBundleReleaseTag;
+    };
 
     if (!publishBackend || (publishBackend.backend !== 'cloudflare-r2-api' && !publishBackend.publicBucket)) {
+      const signedBundleReleaseTag = await preserveFallbackDraft();
       const suffix = signedBundleReleaseTag
         ? `; signed repo preserved on private draft release ${signedBundleReleaseTag}`
         : '';
@@ -848,7 +924,22 @@ export async function deliverSignedPlan({
         `No public R2 upload credentials configured (set S3_ENDPOINT/S3_BUCKET or CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID)${suffix}`,
       );
     }
-    await uploadPlanToR2({ plan, writer: publishBackend });
+    try {
+      await uploadPlanToR2({ plan, writer: publishBackend });
+    } catch (uploadErr) {
+      let signedBundleReleaseTag = '';
+      try {
+        signedBundleReleaseTag = await preserveFallbackDraft();
+      } catch {
+        // Best-effort fallback preservation; preserve original upload error.
+      }
+      if (signedBundleReleaseTag) {
+        throw new Error(
+          `${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}; signed repo preserved on private draft release ${signedBundleReleaseTag}`,
+        );
+      }
+      throw uploadErr;
+    }
     if (verifyLive && publicDownloadBase) {
       await verifyPublishedAptEndpoint({
         publicDownloadBase,
@@ -857,9 +948,9 @@ export async function deliverSignedPlan({
         publicArmor,
       });
     }
-    for (const rel of [...cleanupReleases, ...(signedBundleRecord ? [signedBundleRecord] : [])]) {
+    await runWithConcurrency(cleanupReleases, 4, async (rel) => {
       await deleteDraftRelease(rel.stage, rel.id);
-    }
+    });
   }
 }
 

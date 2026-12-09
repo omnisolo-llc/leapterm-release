@@ -47,6 +47,150 @@ export const GHCR_CONTAINER_REGISTRY = String(
   process.env.PROMOTE_GHCR_REGISTRY || '',
 ).trim();
 
+export async function runWithConcurrency(items, concurrency, worker) {
+  const list = Array.from(items);
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, list.length));
+  const results = new Array(list.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const current = nextIndex;
+      if (current >= list.length) break;
+      nextIndex += 1;
+      results[current] = await worker(list[current], current);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+/**
+ * Inspect ZIP Central Directory entries without unpacking the IPA to detect
+ * whether any `flutter_assets/*.txt` entry begins with a `#!` shebang.
+ * Returns `true` conservatively on ZIP64, unsupported compression, or parse
+ * errors so the full `ditto` fallback path still runs when uncertain.
+ */
+export function ipaHasShebangFlutterAssetTxt(ipaPath) {
+  let fd = null;
+  try {
+    const stat = fs.statSync(ipaPath);
+    if (!stat.isFile() || stat.size < 22) return true;
+    fd = fs.openSync(ipaPath, 'r');
+
+    const tailSize = Math.min(stat.size, 65557);
+    const tailOffset = stat.size - tailSize;
+    const tail = Buffer.alloc(tailSize);
+    fs.readSync(fd, tail, 0, tailSize, tailOffset);
+
+    let eocdPos = -1;
+    for (let i = tailSize - 22; i >= 0; i -= 1) {
+      if (
+        tail[i] === 0x50 &&
+        tail[i + 1] === 0x4b &&
+        tail[i + 2] === 0x05 &&
+        tail[i + 3] === 0x06
+      ) {
+        const commentLen = tail.readUInt16LE(i + 20);
+        if (i + 22 + commentLen === tailSize) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos < 0) return true;
+
+    const totalEntries = tail.readUInt16LE(eocdPos + 10);
+    const cdSize = tail.readUInt32LE(eocdPos + 12);
+    const cdOffset = tail.readUInt32LE(eocdPos + 16);
+    if (
+      totalEntries === 0xffff ||
+      cdSize === 0xffffffff ||
+      cdOffset === 0xffffffff ||
+      cdOffset + cdSize > stat.size
+    ) {
+      return true;
+    }
+
+    const cdBuf = Buffer.alloc(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+
+    let offset = 0;
+    for (let idx = 0; idx < totalEntries; idx += 1) {
+      if (offset + 46 > cdBuf.length || cdBuf.readUInt32LE(offset) !== 0x02014b50) {
+        return true;
+      }
+      const method = cdBuf.readUInt16LE(offset + 10);
+      const compSize = cdBuf.readUInt32LE(offset + 20);
+      const uncompSize = cdBuf.readUInt32LE(offset + 24);
+      const nameLen = cdBuf.readUInt16LE(offset + 28);
+      const extraLen = cdBuf.readUInt16LE(offset + 30);
+      const commentLen = cdBuf.readUInt16LE(offset + 32);
+      const localHeaderOffset = cdBuf.readUInt32LE(offset + 42);
+      if (offset + 46 + nameLen > cdBuf.length) return true;
+
+      const entryName = cdBuf.toString('utf8', offset + 46, offset + 46 + nameLen);
+      offset += 46 + nameLen + extraLen + commentLen;
+
+      if (!entryName.includes('flutter_assets') || !entryName.endsWith('.txt')) {
+        continue;
+      }
+      if (
+        compSize === 0xffffffff ||
+        uncompSize === 0xffffffff ||
+        localHeaderOffset === 0xffffffff ||
+        compSize > 16 * 1024 * 1024
+      ) {
+        return true;
+      }
+      if (uncompSize < 2) {
+        continue;
+      }
+      if (localHeaderOffset + 30 > stat.size) return true;
+      const localHdr = Buffer.alloc(30);
+      fs.readSync(fd, localHdr, 0, 30, localHeaderOffset);
+      if (localHdr.readUInt32LE(0) !== 0x04034b50) return true;
+      const localNameLen = localHdr.readUInt16LE(26);
+      const localExtraLen = localHdr.readUInt16LE(28);
+      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      if (dataStart + compSize > stat.size) return true;
+
+      const raw = Buffer.alloc(compSize);
+      fs.readSync(fd, raw, 0, compSize, dataStart);
+      let plain;
+      if (method === 0) {
+        plain = raw;
+      } else if (method === 8) {
+        plain = zlib.inflateRawSync(raw);
+      } else {
+        return true;
+      }
+      if (plain.length >= 2 && plain[0] === 0x23 && plain[1] === 0x21) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function isExpiredPlayEditError(err) {
+  const msg = String(err instanceof Error ? err.message : err || '');
+  return (
+    /edit\b.*expired|expired\b.*\bedit|invalid edit id/i.test(msg) ||
+    (/\/edits\//.test(msg) && /\b(410|expired)\b/i.test(msg))
+  );
+}
+
 export const PUBLIC_TARGETS = Object.freeze([
   'windows',
   'linux',
@@ -2267,7 +2411,7 @@ export async function promoteAppleToAppStoreConnect({
           isZip = false;
         }
 
-        if (isZip) {
+        if (isZip && ipaHasShebangFlutterAssetTxt(packagePath)) {
           const extractDir = path.join(keyDir, 'ios-extract');
           fs.mkdirSync(extractDir, { recursive: true });
           execFileImpl('ditto', ['-x', '-k', packagePath, extractDir], {
@@ -3149,100 +3293,110 @@ export async function promoteAndroidToPlayStore({
     return data;
   };
 
-  const edit = await playRequest('edits', 'POST', {});
-  const editId = edit.id;
-  if (!editId) {
-    throw new Error('Google Play API did not return an edit id');
-  }
-  try {
-    const existingBundles = await playRequest(
-      `edits/${encodeURIComponent(editId)}/bundles`,
-    );
-    const versionCode = Number(normalizedBuild);
-    const alreadyUploaded = (existingBundles.bundles || []).some(
-      (b) => Number(b.versionCode) === versionCode,
-    );
-    if (!alreadyUploaded) {
-      const aabBytes = fs.readFileSync(aabPath);
-      const expectedSha = sha256Hex(aabBytes);
-      const uploaded = await playRequest(
-        `edits/${encodeURIComponent(editId)}/bundles?uploadType=media`,
-        'POST',
-        aabBytes,
-        true,
-      );
-      if (
-        Number(uploaded.versionCode) !== versionCode ||
-        (uploaded.sha256 && uploaded.sha256.toLowerCase() !== expectedSha)
-      ) {
-        throw new Error(
-          `Uploaded AAB versionCode/sha256 mismatch (expected ${versionCode}/${expectedSha}, got ${uploaded.versionCode}/${uploaded.sha256})`,
-        );
-      }
+  const MAX_PLAY_EDIT_ATTEMPTS = 2;
+  for (let editAttempt = 1; editAttempt <= MAX_PLAY_EDIT_ATTEMPTS; editAttempt += 1) {
+    const edit = await playRequest('edits', 'POST', {});
+    const editId = edit.id;
+    if (!editId) {
+      throw new Error('Google Play API did not return an edit id');
     }
+    try {
+      const existingBundles = await playRequest(
+        `edits/${encodeURIComponent(editId)}/bundles`,
+      );
+      const versionCode = Number(normalizedBuild);
+      const alreadyUploaded = (existingBundles.bundles || []).some(
+        (b) => Number(b.versionCode) === versionCode,
+      );
+      if (!alreadyUploaded) {
+        const aabBytes = fs.readFileSync(aabPath);
+        const expectedSha = sha256Hex(aabBytes);
+        const uploaded = await playRequest(
+          `edits/${encodeURIComponent(editId)}/bundles?uploadType=media`,
+          'POST',
+          aabBytes,
+          true,
+        );
+        if (
+          Number(uploaded.versionCode) !== versionCode ||
+          (uploaded.sha256 && uploaded.sha256.toLowerCase() !== expectedSha)
+        ) {
+          throw new Error(
+            `Uploaded AAB versionCode/sha256 mismatch (expected ${versionCode}/${expectedSha}, got ${uploaded.versionCode}/${uploaded.sha256})`,
+          );
+        }
+      }
 
-    await playRequest(
-      `edits/${encodeURIComponent(editId)}/listings/${encodeURIComponent(androidListing.language)}`,
-      'PUT',
-      {
-        language: androidListing.language,
-        title: androidListing.title,
-        shortDescription: androidListing.shortDescription,
-        fullDescription: androidListing.fullDescription,
-      },
-    );
-
-    const putTrackRelease = async (releaseStatus) => {
       await playRequest(
-        `edits/${encodeURIComponent(editId)}/tracks/${encodeURIComponent(track)}`,
+        `edits/${encodeURIComponent(editId)}/listings/${encodeURIComponent(androidListing.language)}`,
         'PUT',
         {
-          track,
-          releases: [
-            {
-              name: `v${normalizedVersion} (${normalizedBuild})`,
-              versionCodes: [String(versionCode)],
-              status: releaseStatus,
-              releaseNotes: [
-                {
-                  language: androidListing.language,
-                  text: androidListing.releaseNotes,
-                },
-              ],
-            },
-          ],
+          language: androidListing.language,
+          title: androidListing.title,
+          shortDescription: androidListing.shortDescription,
+          fullDescription: androidListing.fullDescription,
         },
       );
-      await playRequest(
-        `edits/${encodeURIComponent(editId)}:validate`,
-        'POST',
-        {},
-      );
-    };
 
-    try {
-      await putTrackRelease('completed');
-    } catch (validateErr) {
-      if (
-        String(validateErr.message || '').includes(
-          'Only releases with status draft may be created on draft app',
-        )
-      ) {
-        console.warn(
-          `Google Play app is in draft status; creating ${track} release as status draft.`,
+      const putTrackRelease = async (releaseStatus) => {
+        await playRequest(
+          `edits/${encodeURIComponent(editId)}/tracks/${encodeURIComponent(track)}`,
+          'PUT',
+          {
+            track,
+            releases: [
+              {
+                name: `v${normalizedVersion} (${normalizedBuild})`,
+                versionCodes: [String(versionCode)],
+                status: releaseStatus,
+                releaseNotes: [
+                  {
+                    language: androidListing.language,
+                    text: androidListing.releaseNotes,
+                  },
+                ],
+              },
+            ],
+          },
         );
-        await putTrackRelease('draft');
-      } else {
-        throw validateErr;
-      }
-    }
+        await playRequest(
+          `edits/${encodeURIComponent(editId)}:validate`,
+          'POST',
+          {},
+        );
+      };
 
-    await playRequest(`edits/${encodeURIComponent(editId)}:commit`, 'POST', {});
-  } catch (err) {
-    await playRequest(`edits/${encodeURIComponent(editId)}`, 'DELETE').catch(
-      () => {},
-    );
-    throw err;
+      try {
+        await putTrackRelease('completed');
+      } catch (validateErr) {
+        if (
+          String(validateErr.message || '').includes(
+            'Only releases with status draft may be created on draft app',
+          )
+        ) {
+          console.warn(
+            `Google Play app is in draft status; creating ${track} release as status draft.`,
+          );
+          await putTrackRelease('draft');
+        } else {
+          throw validateErr;
+        }
+      }
+
+      await playRequest(`edits/${encodeURIComponent(editId)}:commit`, 'POST', {});
+      break;
+    } catch (err) {
+      await playRequest(`edits/${encodeURIComponent(editId)}`, 'DELETE').catch(
+        () => {},
+      );
+      if (isExpiredPlayEditError(err) && editAttempt < MAX_PLAY_EDIT_ATTEMPTS) {
+        console.warn(
+          `Play Store edit ${editId} expired during promotion; retrying with a fresh edit (attempt ${editAttempt + 1}/${MAX_PLAY_EDIT_ATTEMPTS}).`,
+        );
+        continue;
+      }
+      throw err;
+    }
   }
 
   return {
@@ -3285,9 +3439,16 @@ export function assertStoreTrackIsolation({
   if (preReleaseTracks.size === 0) {
     return;
   }
-  if (publishGithubRelease) {
+  const normalizedRollout = String(rolloutEnvironment || 'auto')
+    .trim()
+    .toLowerCase();
+  const isInternalOnlyNoRollout =
+    normalizedRollout === 'none' &&
+    preReleaseTracks.size === 1 &&
+    preReleaseTracks.has('internal');
+  if (publishGithubRelease && !isInternalOnlyNoRollout) {
     throw new Error(
-      'Cannot publish public GitHub Release in the same promotion as pre-release store tracks (internal/alpha/beta/testflight)',
+      'Cannot publish public GitHub Release in the same promotion as pre-release store tracks (internal/alpha/beta/testflight) unless promoting internal-only tracks with rollout_environment=none',
     );
   }
   const hasProductionStore =
@@ -3299,9 +3460,6 @@ export function assertStoreTrackIsolation({
       'Cannot mix pre-release store tracks (internal/alpha/beta/testflight) with public production store tracks (app-store/production)',
     );
   }
-  const normalizedRollout = String(rolloutEnvironment || 'auto')
-    .trim()
-    .toLowerCase();
   if (normalizedRollout === 'production') {
     throw new Error(
       'Cannot target production rollout_environment when promoting pre-release store tracks (internal/alpha/beta/testflight)',
@@ -4856,29 +5014,37 @@ export async function promoteRelease({
         allowPartialWave: !readiness.ready,
       });
 
-      for (const item of publicLinks.artifacts) {
-        const binPath = await requireStagingAsset(item.name);
-        const shaPath = await requireStagingAsset(`${item.name}.sha256`);
-        const sigPath = await requireStagingAsset(`${item.name}.sha256.sig`);
+      const verifiedArtifacts = await runWithConcurrency(
+        publicLinks.artifacts,
+        5,
+        async (item) => {
+          const [binPath, shaPath, sigPath] = await Promise.all([
+            requireStagingAsset(item.name),
+            requireStagingAsset(`${item.name}.sha256`),
+            requireStagingAsset(`${item.name}.sha256.sig`),
+          ]);
 
-        const actualBytes = fs.statSync(binPath).size;
-        const actualSha = sha256Hex(fs.readFileSync(binPath));
-        if (actualSha !== item.sha256 || actualBytes !== item.bytes) {
-          throw new Error(
-            `Digest/size mismatch for ${item.name}: expected ${item.sha256} (${item.bytes}B), got ${actualSha} (${actualBytes}B)`,
-          );
-        }
-        const recordedShaLine = fs
-          .readFileSync(shaPath, 'utf8')
-          .trim()
-          .split(/\s+/)[0];
-        if (recordedShaLine !== actualSha) {
-          throw new Error(`.sha256 file mismatch for ${item.name}`);
-        }
-        verifyGpgSignature(keyringPath, sigPath, shaPath);
-
-        filesToUpload.push(binPath, shaPath, sigPath);
-        sha256Entries.push({ name: item.name, sha256: actualSha });
+          const actualBytes = fs.statSync(binPath).size;
+          const actualSha = sha256Hex(fs.readFileSync(binPath));
+          if (actualSha !== item.sha256 || actualBytes !== item.bytes) {
+            throw new Error(
+              `Digest/size mismatch for ${item.name}: expected ${item.sha256} (${item.bytes}B), got ${actualSha} (${actualBytes}B)`,
+            );
+          }
+          const recordedShaLine = fs
+            .readFileSync(shaPath, 'utf8')
+            .trim()
+            .split(/\s+/)[0];
+          if (recordedShaLine !== actualSha) {
+            throw new Error(`.sha256 file mismatch for ${item.name}`);
+          }
+          verifyGpgSignature(keyringPath, sigPath, shaPath);
+          return { binPath, shaPath, sigPath, name: item.name, actualSha };
+        },
+      );
+      for (const verified of verifiedArtifacts) {
+        filesToUpload.push(verified.binPath, verified.shaPath, verified.sigPath);
+        sha256Entries.push({ name: verified.name, sha256: verified.actualSha });
       }
 
       const publicLinksJson = `${JSON.stringify(publicLinks, null, 2)}\n`;
@@ -5033,13 +5199,13 @@ export async function promoteRelease({
         publicRelease = await createRes.json();
       } else if (existingRes.ok) {
         publicRelease = await existingRes.json();
-        for (const existingAsset of publicRelease.assets || []) {
+        await runWithConcurrency(publicRelease.assets || [], 5, async (existingAsset) => {
           await githubRequest(
             `https://api.github.com/repos/${publicRepo}/releases/assets/${existingAsset.id}`,
             effectivePublicToken,
             { method: 'DELETE' },
           );
-        }
+        });
       } else {
         throw new Error(
           `Failed checking existing public release (${existingRes.status})`,
@@ -5050,7 +5216,7 @@ export async function promoteRelease({
         /\{\?.*$/,
         '',
       );
-      for (const filePath of filesToUpload) {
+      await runWithConcurrency(filesToUpload, 4, async (filePath) => {
         const fileName = path.basename(filePath);
         const data = fs.readFileSync(filePath);
         await githubRequest(
@@ -5065,7 +5231,7 @@ export async function promoteRelease({
             body: data,
           },
         );
-      }
+      });
 
       await githubRequest(
         `https://api.github.com/repos/${publicRepo}/releases/${publicRelease.id}`,

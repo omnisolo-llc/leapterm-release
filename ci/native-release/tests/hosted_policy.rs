@@ -1054,3 +1054,142 @@ fn release_workflow_actions_cache_is_unconditionally_rejected_and_setup_ruby_req
     );
     assert!(audit(dir.path()).status.success());
 }
+
+#[test]
+fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_and_private_paths()
+{
+    let dir = fixture();
+    // Positive: all 3 approved public toolchain paths on exact release.yml tracks & nightly-testflight.yml source_ci_gate without restore-keys.
+    put(
+        dir.path(),
+        ".github/workflows/release.yml",
+        concat!(
+            "jobs:\n",
+            "  linux_track:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    environment: downloads\n",
+            "    permissions:\n      contents: read\n",
+            "    steps:\n",
+            "      - name: Restore Flutter\n",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
+            "        with:\n",
+            "          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900\n",
+            "  android_track:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    environment: downloads\n",
+            "    permissions:\n      contents: read\n",
+            "    steps:\n",
+            "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
+            "        with:\n",
+            "          path: ${{ runner.temp }}/public-toolchain-cache/android-ndk\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-android-ndk-28.2.13676358\n",
+            "  web_track:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    environment: downloads\n",
+            "    permissions:\n      contents: read\n",
+            "    steps:\n",
+            "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
+            "        with:\n",
+            "          path: ${{ runner.temp }}/public-toolchain-cache/playwright-chromium\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-playwright-chromium-1.62.1\n",
+        ),
+    );
+    put(
+        dir.path(),
+        ".github/workflows/nightly-testflight.yml",
+        concat!(
+            "jobs:\n",
+            "  source_ci_gate:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    environment: downloads\n",
+            "    permissions:\n      contents: read\n",
+            "    steps:\n",
+            "      - if: ${{ matrix.stage != 'security' }}\n",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
+            "        with:\n",
+            "          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+            "      - if: ${{ matrix.stage == 'web' }}\n",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
+            "        with:\n",
+            "          path: ${{ runner.temp }}/public-toolchain-cache/playwright-chromium\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-playwright-chromium-1.62.1\n",
+        ),
+    );
+    let ok_output = audit(dir.path());
+    assert!(
+        ok_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_output.stdout)
+    );
+    let ok_report: Value = serde_json::from_slice(&ok_output.stdout).unwrap();
+    assert_eq!(ok_report["findings"], json!([]));
+    assert_eq!(
+        ok_report["public_toolchain_caches"],
+        json!([
+            {"workflow": "nightly-testflight.yml", "job": "source_ci_gate", "kind": "flutter-sdk"},
+            {"workflow": "nightly-testflight.yml", "job": "source_ci_gate", "kind": "playwright-chromium"},
+            {"workflow": "release.yml", "job": "android_track", "kind": "android-ndk"},
+            {"workflow": "release.yml", "job": "linux_track", "kind": "flutter-sdk"},
+            {"workflow": "release.yml", "job": "web_track", "kind": "playwright-chromium"},
+        ])
+    );
+
+    // Negative: restore-keys must be rejected.
+    let bad = fixture();
+    put(
+        bad.path(),
+        ".github/workflows/release.yml",
+        "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n          restore-keys: public-toolchain-v1-\n",
+    );
+    rejected(bad.path(), "actions_storage_forbidden");
+
+    // Negative: private/compiler cache paths must stay rejected even on release.yml tracks.
+    for path_expr in [
+        "/tmp/sccache",
+        "${{ runner.temp }}/public-toolchain-cache/sccache",
+        "${{ runner.temp }}/public-toolchain-cache/cargo",
+        "${{ runner.temp }}/public-toolchain-cache/freerdp",
+        "${{ runner.temp }}/public-toolchain-cache/pub-cache",
+        "~/.cargo/registry",
+    ] {
+        let priv_dir = fixture();
+        put(
+            priv_dir.path(),
+            ".github/workflows/release.yml",
+            &format!(
+                "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: {path_expr}\n          key: public-toolchain-v1-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-flutter-sdk-3.47.2\n"
+            ),
+        );
+        rejected(priv_dir.path(), "actions_storage_forbidden");
+    }
+
+    // Negative: unapproved workflow, unapproved job, mismatching kind, actions/cache/restore, dynamic key expression.
+    for (wf_name, yaml) in [
+        (
+            "source-ci.yml",
+            "jobs:\n  source_ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+        ),
+        (
+            "release.yml",
+            "jobs:\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+        ),
+        (
+            "release.yml",
+            "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/android-ndk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-android-ndk-28.2.13676358\n",
+        ),
+        (
+            "release.yml",
+            "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+        ),
+        (
+            "release.yml",
+            "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-${{ github.sha }}\n",
+        ),
+    ] {
+        let case = fixture();
+        put(case.path(), &format!(".github/workflows/{wf_name}"), yaml);
+        rejected(case.path(), "actions_storage_forbidden");
+    }
+}

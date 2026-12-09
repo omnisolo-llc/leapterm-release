@@ -51,6 +51,8 @@ pub struct Request {
     pub auto_promote: bool,
     #[serde(default)]
     pub run_test: bool,
+    #[serde(default)]
+    pub verified_pre_release_ci: bool,
 }
 fn release_route() -> String {
     "option1".into()
@@ -151,6 +153,10 @@ impl Request {
         if !request.build_only && request.include_selfhost {
             return Err("Self-hosted package releases are permanently disabled");
         }
+        if request.verified_pre_release_ci && (request.build_only || request.source_sha.is_empty())
+        {
+            return Err("Verified pre-release CI requires a full release with pinned source_sha");
+        }
         if (!request.source_sha.is_empty() && !valid_sha(&request.source_sha))
             || (!request.builder_sha.is_empty() && !valid_sha(&request.builder_sha))
         {
@@ -193,6 +199,7 @@ impl Request {
         object.remove("builder_sha");
         object.remove("preview_windows_self_sign");
         object.remove("auto_promote");
+        object.remove("verified_pre_release_ci");
         serde_json::to_string(&value).map_err(|_| "Invalid release request")
     }
     pub fn resolve_from(&mut self, env: &Environment) -> Result<()> {

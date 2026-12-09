@@ -16,6 +16,7 @@ import {
   main as runNightlyDispatch,
   parseSemverTag,
   queryHighestAscBuild,
+  REQUIRED_PRE_RELEASE_CI_CELLS,
   REQUIRED_PRE_RELEASE_CI_STAGES,
   resolveAppleApiCredentials,
   resolveDispatchPlan,
@@ -531,18 +532,33 @@ test('release.yml blocks option1_signatures and publish on upstream track failur
   );
 
   const autoPromoteMatch = releaseYml.match(
-    /Auto-promoting release candidate to internal store tracks[\s\S]*?if \[ "\$\{PUBLISH_PUBLIC_RELEASE\}" = "true" \]/,
+    /Auto-promote candidates to internal store tracks[\s\S]*?Retain encrypted publication diagnostics privately/,
   );
-  assert.ok(autoPromoteMatch, 'expected internal store auto-promote block');
+  assert.ok(autoPromoteMatch, 'expected publish auto-promote block');
   assert.ok(
-    autoPromoteMatch[0].includes('-f deploy_docs=false'),
-    'internal store auto-promote run must disable duplicate docs/CDN deploy',
+    autoPromoteMatch[0].includes('-f deploy_docs="${DEPLOY_DOCS}"') &&
+      autoPromoteMatch[0].includes('DEPLOY_DOCS="false"'),
+    'internal-only auto-promote runs must disable duplicate docs/CDN deploy while full public release enables it once',
+  );
+  assert.ok(
+    autoPromoteMatch[0].includes('-f ios_store_action=none'),
+    'publish must not double-promote iOS after promote_ios_partial already promoted it',
+  );
+  assert.equal(
+    (autoPromoteMatch[0].match(/gh workflow run promote-release\.yml/g) || []).length,
+    1,
+    'publish auto-promote must dispatch promote-release.yml once instead of twice',
   );
 
   assert.match(
     releaseYml,
-    /promote_ios_partial:[\s\S]*needs:\s*\[resolve,\s*ios_track,\s*publish\][\s\S]*needs\.ios_track\.result == 'success'[\s\S]*needs\.publish\.result != 'success'[\s\S]*-f publish_github_release=false[\s\S]*-f ios_store_action=internal/,
-    'partial release waves with verified iOS candidate must still promote TestFlight Internal without publishing public release',
+    /promote_ios_partial:[\s\S]*needs:\s*\[resolve,\s*ios_track\][\s\S]*needs\.ios_track\.result == 'success'[\s\S]*-f publish_github_release=false[\s\S]*-f ios_store_action=internal/,
+    'promote_ios_partial must decouple from publish so TestFlight Internal fires immediately after ios_track succeeds',
+  );
+  const partialBlock = releaseYml.slice(releaseYml.indexOf('  promote_ios_partial:'));
+  assert.ok(
+    !partialBlock.includes("needs.publish.result != 'success'"),
+    'promote_ios_partial must not wait for publish to complete or fail',
   );
 });
 
@@ -838,7 +854,7 @@ test('checkPriorVerifiedNightlyGate requires all 13 passing CI stages and exact 
   assert.equal(preflightRes.verifiedRunId, '777001');
 });
 
-test('nightly-testflight.yml runs all 13 pre-release CI stages before dispatch with zero skip bypass', () => {
+test('nightly-testflight.yml runs all 17 sharded pre-release CI cells across 13 stages before dispatch with zero skip bypass', () => {
   const workflowPath = path.resolve(
     __dirname,
     '..',
@@ -852,13 +868,23 @@ test('nightly-testflight.yml runs all 13 pre-release CI stages before dispatch w
   for (const stage of REQUIRED_PRE_RELEASE_CI_STAGES) {
     assert.match(
       content,
-      new RegExp(`^\\s*-\\s+${stage}$`, 'm'),
+      new RegExp(`^\\s*-\\s+stage:\\s+${stage}$`, 'm'),
       `expected pre-release CI stage "${stage}" in nightly-testflight.yml`,
     );
   }
+  for (const label of REQUIRED_PRE_RELEASE_CI_CELLS) {
+    assert.ok(
+      content.includes(`label: ${label}`),
+      `expected sharded cell label "${label}" in nightly-testflight.yml`,
+    );
+  }
+  assert.equal(REQUIRED_PRE_RELEASE_CI_CELLS.length, 17);
   assert.match(content, /REQUIRE_SOURCE_CI_GATE:\s*'true'/);
   assert.match(content, /needs\.source_ci_gate\.result == 'success'/);
-  assert.match(content, /max-parallel:\s*13\b/);
+  assert.match(content, /max-parallel:\s*17\b/);
+  assert.match(content, /PRE_RELEASE_CI_SHARD_INDEX:\s*\$\{\{\s*matrix\.shard_index\s*\}\}/);
+  assert.match(content, /PRE_RELEASE_CI_SHARD_COUNT:\s*\$\{\{\s*matrix\.shard_count\s*\}\}/);
+  assert.match(content, /RELEASE_ARTIFACT_SCOPE:\s*\$\{\{\s*matrix\.scope\s*\}\}/);
   assert.match(content, /bash ci\/native-release\/run\.sh pre-release-ci/);
   assert.match(content, /bash ci\/native-release\/run\.sh retain-nightly-diagnostics/);
   assert.match(content, /Required Reviewers/i);
@@ -925,7 +951,89 @@ test('nightly-testflight-dispatch masks APPLE_CONFIG sub-fields, never logs sour
   }
   assert.ok(visibleLogs.some((l) => l.includes('source_sha=[redacted]')));
   assert.ok(capturedGh.args.includes(`source_sha=${sourceSha}`));
+  assert.ok(capturedGh.args.includes('verified_pre_release_ci=true'));
   assert.equal(capturedGh.env.GH_TOKEN, 'ghs_dispatch_only');
   assert.equal(capturedGh.env.APPLE_CONFIG, undefined);
   assert.equal(capturedGh.env.APP_STORE_CONNECT_API_KEY_BASE64, undefined);
+});
+
+test('checkPriorVerifiedNightlyGate accepts all 17 sharded cells and rejects any missing shard', async () => {
+  const fp = 'a'.repeat(24);
+  const all17Jobs = [
+    ...REQUIRED_PRE_RELEASE_CI_CELLS.map((label, idx) => ({
+      id: 100 + idx,
+      name: `Pre-release CI (${label})`,
+      conclusion: 'success',
+    })),
+    { id: 999, name: 'Dispatch Nightly & Twice-Daily Release', conclusion: 'success' },
+  ];
+  const makeGateFetch = (jobs) => async (url) => {
+    const u = String(url);
+    if (u.includes('/workflows/nightly-testflight.yml/runs')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            workflow_runs: [
+              { id: 888001, status: 'completed', conclusion: 'success', head_branch: 'main' },
+            ],
+          };
+        },
+      };
+    }
+    if (u.includes('/runs/888001/jobs')) {
+      return { ok: true, status: 200, async json() { return { jobs }; } };
+    }
+    if (u.includes('/jobs/999/logs')) {
+      return { ok: true, status: 200, async text() { return `${GATE_MARKER_PREFIX}${fp}\n`; } };
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const ok = await checkPriorVerifiedNightlyGate({
+    gateFingerprint: fp,
+    currentRunId: '888999',
+    fetchImpl: makeGateFetch(all17Jobs),
+  });
+  assert.deepEqual(ok, { verified: true, runId: '888001' });
+
+  const missingOneShard = all17Jobs.filter(
+    (j) => j.name !== 'Pre-release CI (flutter-vm (3/3))',
+  );
+  const rejected = await checkPriorVerifiedNightlyGate({
+    gateFingerprint: fp,
+    currentRunId: '888999',
+    fetchImpl: makeGateFetch(missingOneShard),
+  });
+  assert.deepEqual(rejected, { verified: false, runId: null });
+});
+
+test('buildNightlyDispatchArgs forwards verified_pre_release_ci only with pinned source_sha', () => {
+  const sha = 'b'.repeat(40);
+  const args = buildNightlyDispatchArgs({
+    version: '0.1.9',
+    buildNumber: 88,
+    sourceSha: sha,
+    verifiedPreReleaseCi: true,
+  });
+  assert.ok(args.includes(`source_sha=${sha}`));
+  assert.ok(args.includes('verified_pre_release_ci=true'));
+
+  const unverified = buildNightlyDispatchArgs({
+    version: '0.1.9',
+    buildNumber: 88,
+    sourceSha: sha,
+  });
+  assert.ok(!unverified.includes('verified_pre_release_ci=true'));
+
+  assert.throws(
+    () =>
+      buildNightlyDispatchArgs({
+        version: '0.1.9',
+        buildNumber: 88,
+        verifiedPreReleaseCi: true,
+      }),
+    /verified_pre_release_ci requires an explicit 40-hex source_sha/,
+  );
 });

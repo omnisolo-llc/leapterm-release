@@ -9,7 +9,7 @@ use crate::{
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const AUTHORITY_ENVIRONMENT: &str = "source-ci-authority";
 #[derive(Clone, Deserialize, Serialize)]
@@ -47,19 +47,23 @@ impl Approval {
             || result.not_before_epoch > now
             || now >= result.expires_epoch
             || result.expires_epoch.saturating_sub(result.not_before_epoch) > 86400
-            || result.requests.len() != CI_STAGES.len()
+            || result.requests.len() < CI_STAGES.len()
+            || result.requests.len() > ci_request::MAX_CI_CELLS
         {
             return Err("Source-CI approval is incomplete or expired");
         }
-        let mut seen = BTreeSet::new();
+        let mut stage_shards: BTreeMap<&str, (u16, BTreeSet<u16>)> = BTreeMap::new();
         for stage in &result.requests {
-            if !CI_STAGES.contains(&stage.stage.as_str())
-                || !seen.insert(&stage.stage)
-                || stage.shard_index != 0
-                || stage.shard_count != 1
+            if !ci_request::valid_shard_spec(&stage.stage, stage.shard_index, stage.shard_count)
                 || !hash(&stage.request_sha256)
                 || !hash(&stage.case_ids_sha256)
             {
+                return Err("Invalid Source-CI approved matrix");
+            }
+            let entry = stage_shards
+                .entry(stage.stage.as_str())
+                .or_insert_with(|| (stage.shard_count, BTreeSet::new()));
+            if entry.0 != stage.shard_count || !entry.1.insert(stage.shard_index) {
                 return Err("Invalid Source-CI approved matrix");
             }
             let request = SourceCiRequest {
@@ -72,6 +76,13 @@ impl Approval {
             if request_digest(&request)? != stage.request_sha256 {
                 return Err("Source-CI approval request changed");
             }
+        }
+        if stage_shards.len() != CI_STAGES.len()
+            || stage_shards
+                .values()
+                .any(|(count, indices)| indices.len() != *count as usize)
+        {
+            return Err("Invalid Source-CI approved matrix");
         }
         if result.source_ref == "refs/heads/main" && result.base_sha != result.identity.source_sha {
             return Err("Source-CI approved base changed");
@@ -644,7 +655,7 @@ pub fn fresh_ci_observation(env: &Environment, request: &SourceCiRequest) -> Res
     }
     let run = subject_run(&mut public, &request.identity)?;
     let jobs = run_jobs(&mut public, &request.identity)?;
-    let name = format!("ci [{}]", request.stage);
+    let name = ci_request::job_name(&request.stage, request.shard_index, request.shard_count);
     let active = jobs
         .iter()
         .filter(|j| {

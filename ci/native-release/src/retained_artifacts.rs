@@ -36,6 +36,34 @@ pub fn ordinary(path: &Path) -> Result<PathBuf> {
     let text = path.to_str().ok_or("Invalid native artifact path")?;
     Ok(PathBuf::from(text.strip_prefix("\\\\?\\").unwrap_or(text)))
 }
+pub fn runner_dir(env: &Environment) -> Result<PathBuf> {
+    runner(env)
+}
+pub fn identity_value(env: &Environment, source_sha: &str) -> Result<Value> {
+    identity(env, source_sha)
+}
+/// Retain encrypted `diagnostics.sealed` directly to private storage without
+/// cloning private source or compiling the private release CLI.
+pub fn retain_diagnostics_direct(
+    env: &Environment,
+    source_sha: &str,
+    sealed_path: &Path,
+    scope: &str,
+) -> Result<Value> {
+    let pipeline = pipeline_kind(env)?;
+    let id = identity(env, source_sha)?;
+    let runner = runner(env)?;
+    let storage_config = required(env, "STORAGE_CONFIG")?;
+    crate::direct_storage::retain_diagnostics(
+        env,
+        &runner,
+        sealed_path,
+        &id,
+        pipeline,
+        scope,
+        storage_config,
+    )
+}
 fn runner(env: &Environment) -> Result<PathBuf> {
     let path = Path::new(required(env, "RUNNER_TEMP")?);
     if !path.is_absolute() {
