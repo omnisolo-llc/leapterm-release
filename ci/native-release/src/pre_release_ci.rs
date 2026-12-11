@@ -454,6 +454,14 @@ pub fn verify_nightly_stage_receipt(
     )
 }
 
+/// Returns `true` when `stage` requires full Git history rather than a
+/// shallow `--depth=1` checkout (`security` scans history, `agent-lifecycle`
+/// resolves the predecessor commit, and `packaging` verifies historical workflow
+/// commits reachable from `HEAD`).
+pub fn stage_requires_full_history(stage: &str) -> bool {
+    matches!(stage, "security" | "agent-lifecycle" | "packaging")
+}
+
 /// Execute one zero-leak stage of the 13-stage pre-release CI gate on the exact
 /// resolved `source_sha`. Strips all checkout credentials and secrets before
 /// running `leap-release ci`, verifies every test case passed with zero skips,
@@ -472,7 +480,7 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
             request.shard_index + 1,
             request.shard_count
         );
-        let full_history = matches!(request.stage.as_str(), "security" | "agent-lifecycle");
+        let full_history = stage_requires_full_history(&request.stage);
         let (acquired, _) = acquire_private_main_source(
             env,
             &root,
