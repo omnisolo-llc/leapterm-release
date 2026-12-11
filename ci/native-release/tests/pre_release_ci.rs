@@ -444,3 +444,26 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
         Some("${{ needs.resolve_nightly.outputs.source_sha }}")
     );
 }
+
+#[test]
+fn stage_requires_full_history_includes_packaging_security_and_agent_lifecycle() {
+    for stage in ["security", "agent-lifecycle", "packaging"] {
+        assert!(
+            leap_release_launcher::pre_release_ci::stage_requires_full_history(stage),
+            "{stage} requires full Git history in pre-release CI"
+        );
+    }
+    for stage in [
+        "source",
+        "rust",
+        "flutter-vm",
+        "flutter-browser",
+        "mcp",
+        "web",
+    ] {
+        assert!(
+            !leap_release_launcher::pre_release_ci::stage_requires_full_history(stage),
+            "{stage} should use shallow checkout"
+        );
+    }
+}
