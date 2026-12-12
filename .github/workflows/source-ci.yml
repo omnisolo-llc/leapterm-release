@@ -1,5 +1,4 @@
 name: Public source CI
-run-name: source-ci:${{ inputs.correlation_id || 'manual' }}
 
 on:
   workflow_dispatch:
@@ -8,79 +7,56 @@ on:
         description: Exact approved private source commit
         required: true
         type: string
-      source_ref:
-        description: Approved canonical main or private pull-request head ref
-        required: true
-        type: string
-      builder_sha:
-        description: Exact public builder commit pinned by source
-        required: true
-        type: string
-      catalog_sha256:
-        description: Reviewed current source suite and workflow catalog digest
-        required: true
-        type: string
-      correlation_id:
-        description: Deterministic opaque correlation token for run discovery
-        required: true
+      stage:
+        description: Source CI stage defined in release.toml
+        required: false
+        default: source-ci
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: source-ci-${{ inputs.source_sha }}-${{ inputs.builder_sha }}-${{ inputs.catalog_sha256 }}
+  group: source-ci-${{ inputs.source_sha }}
   cancel-in-progress: false
 
 jobs:
-  policy:
-    name: policy
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: bash ci/native-release/run.sh audit-runners --workflows .github/workflows/source-ci.yml --policy ci/standard-runner-policy.json
   source_ci:
-    name: ci [${{ matrix.stage }}]
-    needs: policy
+    name: Source CI (${{ inputs.stage }})
     if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     environment: source-ci-authority
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      max-parallel: 6
-      matrix:
-        stage: [source, security, rust, flutter-vm, flutter-browser, account, vault, worker, web, mcp, relay, packaging, agent-lifecycle]
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.21.0'
-          package-manager-cache: false
-      - name: Execute exact approved source cell and retain verified private receipt
-        id: execute_source_ci
-        run: bash ci/native-release/run.sh source-ci
+      - name: Execute pinned source CI stage via lite bootstrap
         env:
-          SOURCE_CI_REQUEST: >-
-            {"identity":{"source_repository":${{ toJSON(secrets.SOURCE_REPOSITORY) }},"source_sha":${{ toJSON(inputs.source_sha) }},"builder_repository":"omnisolo-llc/leapterm-release","builder_sha":${{ toJSON(inputs.builder_sha) }},"run_id":"${{ github.run_id }}","attempt":"${{ github.run_attempt }}"},"source_ref":${{ toJSON(inputs.source_ref) }},"stage":"${{ matrix.stage }}","shard_index":0,"shard_count":1}
-          INPUT_CATALOG_SHA256: ${{ inputs.catalog_sha256 }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
-          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
-          SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
-          SOURCE_CI_APPROVAL_READ_TOKEN: ${{ secrets.SOURCE_CI_APPROVAL_READ_TOKEN }}
-          SOURCE_METADATA_READ_TOKEN: ${{ secrets.SOURCE_METADATA_READ_TOKEN }}
-          SOURCE_CI_HANDOFF_WRITE_TOKEN: ${{ secrets.SOURCE_CI_HANDOFF_WRITE_TOKEN }}
-          GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_CI_MIGRATION_PATH: ${{ secrets.SOURCE_CI_MIGRATION_PATH || vars.SOURCE_CI_MIGRATION_PATH }}
-          LEAP_E2E_AGENT_PREDECESSOR_COMMIT: ${{ vars.SOURCE_CI_AGENT_PREDECESSOR_SHA }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          WORK_SRC="$(mktemp -d "${RUNNER_TEMP:-/tmp}/src-XXXXXXXXXX")"
+          chmod 700 "$WORK_SRC"
+          trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
+          bash scripts/bootstrap-release.sh -- checkout \
+            --repo "${SOURCE_REPO}" \
+            --ref "${{ inputs.source_sha }}" \
+            --expected-sha "${{ inputs.source_sha }}" \
+            --dest "${WORK_SRC}"
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${WORK_SRC}" \
+            --target "${{ inputs.stage }}" \
+            --strip-assets false

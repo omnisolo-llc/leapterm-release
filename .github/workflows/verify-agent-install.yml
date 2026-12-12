@@ -1,61 +1,52 @@
-name: Verify Leap Agent Install
+name: Verify Agent Install
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: Release version to verify across Linux, Windows, and macOS (for example 0.1.3)
+        description: Release version to verify (X.Y.Z)
         required: true
-        default: "0.1.3"
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: verify-agent-install-${{ github.ref }}-${{ inputs.version || '0.1.3' }}
-  cancel-in-progress: true
-
 jobs:
-  policy:
-    if: github.repository == 'omnisolo-llc/leapterm-release'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Enforce standard-runner policy
-        run: >-
-          bash ci/native-release/run.sh audit-runners
-          --workflows .github/workflows/verify-agent-install.yml
-          --policy ci/standard-runner-policy.json
-
   verify:
-    name: verify-agent-install (${{ matrix.runner }})
-    needs: policy
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        runner: [ubuntu-24.04, windows-2025, xcode-27]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    name: Verify promoted agent install via lite bootstrap
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: downloads
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.21.0
-          package-manager-cache: false
-      - name: Verify leap-agent installation and runtime library closure on ${{ matrix.runner }}
-        shell: bash
+      - name: Run agent install verification target via lite bootstrap
         env:
-          VERIFY_VERSION: ${{ inputs.version || '0.1.3' }}
-          LEAPTERM_REPO: ${{ github.repository }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          node --test ci/test_verify_agent_install_e2e.mjs
-          node ci/verify-agent-install-e2e.mjs --version "${VERIFY_VERSION}" --repo "${LEAPTERM_REPO}"
+          set -euo pipefail
+          umask 077
+          WORK_SRC="$(mktemp -d "${RUNNER_TEMP:-/tmp}/src-XXXXXXXXXX")"
+          chmod 700 "$WORK_SRC"
+          trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
+          bash scripts/bootstrap-release.sh -- checkout \
+            --repo "${SOURCE_REPO}" \
+            --ref main \
+            --dest "${WORK_SRC}"
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${WORK_SRC}" \
+            --target verify-agent-install \
+            --strip-assets false

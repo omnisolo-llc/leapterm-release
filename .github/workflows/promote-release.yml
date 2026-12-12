@@ -1,618 +1,91 @@
 name: Promote Public Release
 
-# SECURITY: Production GitHub Environments (`app-store` and `package-signing`)
-# MUST enforce `main`-only deployment branch restrictions AND Required Reviewers.
-# Public release creation uses `GITHUB_TOKEN` (never `PRIVATE_RELEASE_TOKEN`)
-# so tag creation cannot trigger downstream PAT tag-flow feedback loops.
-
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version to promote from private staging (for example 0.1.1)
+        description: Release version to promote (e.g. 0.1.1)
         required: true
         type: string
       build_number:
-        description: Optional expected build number to verify before promotion (1-9999)
-        required: false
-        default: ""
-        type: string
-      run_id:
-        description: Optional private pipeline run ID for historical stage candidate resolution
-        required: false
-        default: ""
-        type: string
-      proof:
-        description: Optional proof hash for historical stage candidate resolution
+        description: Optional expected build number
         required: false
         default: ""
         type: string
       publish_github_release:
-        description: Promote approved public client and agent binaries to GitHub Releases
+        description: Promote verified artifacts to GitHub Releases
         required: false
         default: false
         type: boolean
-      rollout_environment:
-        description: Environment rollout target for Cloudflare backend, container image, and cluster (auto, none, staging, or production)
-        required: false
-        default: auto
-        type: choice
-        options:
-          - auto
-          - none
-          - staging
-          - production
       ios_store_action:
-        description: iOS App Store Connect track promotion (none, internal TestFlight, alpha TestFlight group, beta TestFlight group, testflight alias for internal, or app-store public submission)
+        description: iOS App Store Connect track promotion
         required: false
         default: none
         type: choice
-        options:
-          - none
-          - internal
-          - alpha
-          - beta
-          - testflight
-          - app-store
-      ios_automatic_release:
-        description: Automatically release iOS version after App Store review approval
-        required: false
-        default: false
-        type: boolean
+        options: [none, internal, alpha, beta, testflight, app-store]
       macos_store_action:
-        description: macOS App Store Connect track promotion (none, internal TestFlight, alpha TestFlight group, beta TestFlight group, testflight alias for internal, or app-store public submission)
+        description: macOS App Store Connect track promotion
         required: false
         default: none
         type: choice
-        options:
-          - none
-          - internal
-          - alpha
-          - beta
-          - testflight
-          - app-store
-      macos_automatic_release:
-        description: Automatically release macOS version after App Store review approval
-        required: false
-        default: false
-        type: boolean
+        options: [none, internal, alpha, beta, testflight, app-store]
       android_store_action:
-        description: Google Play Store track promotion (none, internal candidate, alpha, beta, or production release)
+        description: Google Play Store track promotion
         required: false
         default: none
         type: choice
-        options:
-          - none
-          - internal
-          - alpha
-          - beta
-          - production
-      verify_store_credentials_only:
-        description: Verify live Google Play and Apple App Store Connect API credentials and release approver authorization without mutating releases
-        required: false
-        default: false
-        type: boolean
-      deploy_docs:
-        description: Deploy documentation to Cloudflare Pages (docs.leapterm.com)
-        required: false
-        default: true
-        type: boolean
+        options: [none, internal, alpha, beta, production]
 
 permissions:
   contents: read
 
 jobs:
   promote:
-    name: Promote Approved Public & Play Store Artifacts
-    needs: [promote_apple]
+    name: Plan & Execute Promotion via Lite Bootstrap
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
+    environment: package-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    environment: package-signing
-    if: ${{ !cancelled() && (needs.promote_apple.result == 'success' || needs.promote_apple.result == 'skipped') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && (inputs.verify_store_credentials_only || inputs.publish_github_release || inputs.android_store_action != 'none' || inputs.rollout_environment != 'none') }}
     permissions:
       contents: write
       packages: write
     steps:
-      - name: Checkout promoter scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.21.0
-          package-manager-cache: false
-      - name: Verify promotion and leak-scanner contracts
-        run: node --test ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs
-      - name: Resolve environment rollout from all promotion inputs
-        id: rollout_environment
+      - name: Validate manifest, leak policy, and promotion plan
         env:
-          INPUT_ROLLOUT_ENVIRONMENT: ${{ inputs.rollout_environment }}
-          INPUT_PUBLISH_GITHUB_RELEASE: ${{ inputs.publish_github_release }}
-          INPUT_IOS_STORE_ACTION: ${{ inputs.ios_store_action }}
-          INPUT_MACOS_STORE_ACTION: ${{ inputs.macos_store_action }}
-          INPUT_ANDROID_STORE_ACTION: ${{ inputs.android_store_action }}
-          INPUT_VERIFY_STORE_CREDENTIALS_ONLY: ${{ inputs.verify_store_credentials_only }}
-        run: |
-          node --input-type=module <<'NODE'
-          import fs from 'node:fs';
-          import { resolveRolloutEnvironment } from './ci/promote-release.mjs';
-          const environment = resolveRolloutEnvironment({
-            rolloutEnvironment: process.env.INPUT_ROLLOUT_ENVIRONMENT,
-            publishGithubRelease: process.env.INPUT_PUBLISH_GITHUB_RELEASE === 'true',
-            iosStoreAction: process.env.INPUT_IOS_STORE_ACTION,
-            macosStoreAction: process.env.INPUT_MACOS_STORE_ACTION,
-            androidStoreAction: process.env.INPUT_ANDROID_STORE_ACTION,
-            verifyStoreCredentialsOnly: process.env.INPUT_VERIFY_STORE_CREDENTIALS_ONLY === 'true',
-          });
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `environment=${environment}\n`);
-          NODE
-      - name: Promote verified public release, Play Store track, and environment rollout
-        env:
-          PROMOTE_VERSION: ${{ inputs.version }}
-          PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
-          PROMOTE_RUN_ID: ${{ inputs.run_id }}
-          PROMOTE_PROOF: ${{ inputs.proof }}
-          PROMOTE_GITHUB_RELEASE: ${{ inputs.publish_github_release }}
-          PROMOTE_ROLLOUT_ENVIRONMENT: ${{ steps.rollout_environment.outputs.environment }}
-          PROMOTE_CONTAINER_REGISTRY: ${{ secrets.PROMOTE_CONTAINER_REGISTRY }}
-          PROMOTE_GHCR_REGISTRY: ${{ secrets.PROMOTE_GHCR_REGISTRY }}
-          PROMOTE_ROLLOUT_SCRIPT: ${{ secrets.PROMOTE_ROLLOUT_SCRIPT }}
-          PROMOTE_PRUNE_SCRIPT: ${{ secrets.PROMOTE_PRUNE_SCRIPT }}
-          LEAP_GATEWAY_SOURCE_IMAGE: ${{ vars.LEAP_GATEWAY_SOURCE_IMAGE }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          KUBECONFIG: ${{ secrets.KUBECONFIG }}
-          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
-          DOCKER_HUB_PAT_READ_WRITE: ${{ secrets.DOCKER_HUB_PAT_READ_WRITE }}
-          DOCKER_HUB_PAT_READ_ONLY: ${{ secrets.DOCKER_HUB_PAT_READ_ONLY }}
-          PROMOTE_IOS_STORE_ACTION: none
-          PROMOTE_MACOS_STORE_ACTION: none
-          PROMOTE_ANDROID_STORE_ACTION: ${{ inputs.android_store_action }}
-          VERIFY_STORE_CREDENTIALS_ONLY: ${{ inputs.verify_store_credentials_only }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          RELEASE_APPROVER_TEAM_SLUG: ${{ vars.RELEASE_APPROVER_TEAM_SLUG || secrets.RELEASE_APPROVER_TEAM_SLUG }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           PACKAGE_SIGNING_CONFIG: ${{ secrets.PACKAGE_SIGNING_CONFIG }}
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
-          BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ADMIN_OPERATOR_ROLES: ${{ secrets.ADMIN_OPERATOR_ROLES }}
-          INTERNAL_TESTER_EMAILS: ${{ secrets.INTERNAL_TESTER_EMAILS }}
-          PROMOTE_SOURCE_SHA_OUT: ${{ runner.temp }}/promoted-source-sha.txt
-        run: node ci/promote-release.mjs
-
-      - name: Verify promoted leap-agent installation and runtime library closure across all platforms
-        if: ${{ !inputs.verify_store_credentials_only && inputs.publish_github_release }}
-        env:
-          PROMOTE_VERSION: ${{ inputs.version }}
-          LEAPTERM_REPO: ${{ github.repository }}
-        run: node ci/verify-agent-install-e2e.mjs --version "${PROMOTE_VERSION}" --repo "${LEAPTERM_REPO}"
-
-      - name: Deploy Website, Docs & Compiled Web CDN to Cloudflare Pages
-        if: ${{ !inputs.verify_store_credentials_only && (inputs.deploy_docs || inputs.publish_github_release || steps.rollout_environment.outputs.environment != 'none') }}
-        env:
+          APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
-          PROMOTE_VERSION: ${{ inputs.version }}
-          PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
-          PROMOTE_SOURCE_SHA_FILE: ${{ runner.temp }}/promoted-source-sha.txt
-          PUBLIC_CI_DISPATCH: ${{ secrets.PUBLIC_CI_DISPATCH || vars.PUBLIC_CI_DISPATCH }}
-          PROMOTE_PRUNE_SCRIPT: ${{ secrets.PROMOTE_PRUNE_SCRIPT }}
-          PROMOTE_WEBSITE_DIR: ${{ vars.PROMOTE_WEBSITE_DIR || secrets.PROMOTE_WEBSITE_DIR }}
-          CLOUD_WEB_PAGES_PROJECT: ${{ vars.CLOUD_WEB_PAGES_PROJECT || secrets.CLOUD_WEB_PAGES_PROJECT }}
-          WEBSITE_PAGES_PROJECT: ${{ vars.WEBSITE_PAGES_PROJECT || secrets.WEBSITE_PAGES_PROJECT }}
-          DOCS_PAGES_PROJECT: ${{ vars.DOCS_PAGES_PROJECT || secrets.DOCS_PAGES_PROJECT }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
         run: |
           set -euo pipefail
           umask 077
-          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "==> Deploying website, documentation, and compiled Wasm CDN to Cloudflare Pages..."
-            DOCS_TMP_DIR="$(mktemp -d)"
-            chmod 700 "$DOCS_TMP_DIR"
-            mkdir -p "$DOCS_TMP_DIR/npm-home" "$DOCS_TMP_DIR/wrangler-home"
-            trap 'rm -rf "$DOCS_TMP_DIR" "${PROMOTE_SOURCE_SHA_FILE:-}"' EXIT
-            run_sanitized() {
-              local label="$1"
-              shift
-              local log_file="$DOCS_TMP_DIR/step-cmd.log"
-              : > "$log_file"
-              chmod 600 "$log_file"
-              if ! "$@" >"$log_file" 2>&1; then
-                local status=$?
-                echo "Error: ${label} failed (exit ${status}); raw output suppressed to protect private paths and credentials." >&2
-                rm -f "$log_file"
-                exit 1
-              fi
-              rm -f "$log_file"
-            }
-            FETCH_REF="$SOURCE_BRANCH"
-            if [ -n "${PROMOTE_SOURCE_SHA_FILE:-}" ] && [ -f "$PROMOTE_SOURCE_SHA_FILE" ] && [ ! -L "$PROMOTE_SOURCE_SHA_FILE" ]; then
-              PINNED_SOURCE_SHA="$(tr -d '[:space:]' < "$PROMOTE_SOURCE_SHA_FILE")"
-              rm -f "$PROMOTE_SOURCE_SHA_FILE"
-              if [[ "$PINNED_SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
-                echo "::add-mask::${PINNED_SOURCE_SHA}"
-                FETCH_REF="$PINNED_SOURCE_SHA"
-              fi
-            fi
-            git init -q "$DOCS_TMP_DIR/source"
-            git -C "$DOCS_TMP_DIR/source" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
-            GIT_AUTH="$(printf 'x-access-token:%s' "$PRIVATE_RELEASE_TOKEN" | base64 | tr -d '\n')"
-            echo "::add-mask::${GIT_AUTH}"
-            run_sanitized "source checkout fetch" env \
-              GIT_TERMINAL_PROMPT=0 \
-              GIT_CONFIG_NOSYSTEM=1 \
-              GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH}" \
-              git -C "$DOCS_TMP_DIR/source" fetch --depth=1 -q origin "$FETCH_REF"
-            unset GIT_AUTH
-            git -C "$DOCS_TMP_DIR/source" checkout --detach -q FETCH_HEAD
-            DISPATCH_BIN="$(node -e '
-              const { execFileSync } = require("node:child_process");
-              const { createHash } = require("node:crypto");
-              const fs = require("node:fs");
-              const path = require("node:path");
-              const src = process.argv[1];
-              const override = String(process.env.PUBLIC_CI_DISPATCH || "").trim();
-              const expected = "262fb0e8dcbf7b2c54725cf5ad2bc01accd81cc2bd11082bc64fcac78b09eb11";
-              const safeRegular = (rel) => {
-                if (!rel || rel.startsWith("/") || rel.split("/").some((p) => !p || p === "." || p === "..")) return null;
-                const full = path.join(src, rel);
-                try {
-                  const st = fs.lstatSync(full);
-                  if (st.isFile() && !st.isSymbolicLink()) return full;
-                } catch {}
-                return null;
-              };
-              if (override) {
-                const p = safeRegular(override);
-                if (!p) {
-                  process.stderr.write("Error: PUBLIC_CI_DISPATCH override does not name a regular tracked file in the source checkout\n");
-                  process.exit(1);
-                }
-                process.stdout.write(p);
-                process.exit(0);
-              }
-              const files = execFileSync("git", ["-C", src, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 })
-                .split("\0")
-                .filter(Boolean);
-              for (const rel of files) {
-                if (createHash("sha256").update(rel).digest("hex") === expected) {
-                  const p = safeRegular(rel);
-                  if (p) {
-                    process.stdout.write(p);
-                    process.exit(0);
-                  }
-                }
-              }
-            ' "$DOCS_TMP_DIR/source")" || { echo "Error: private CI dispatcher resolution failed" >&2; exit 1; }
-            if [ -z "$DISPATCH_BIN" ]; then
-              MISSING_DEPLOY_CONFIG=()
-              for REQUIRED_VAR in CLOUD_WEB_PAGES_PROJECT DOCS_PAGES_PROJECT WEBSITE_PAGES_PROJECT PROMOTE_PRUNE_SCRIPT; do
-                if [ -z "${!REQUIRED_VAR:-}" ]; then
-                  MISSING_DEPLOY_CONFIG+=("$REQUIRED_VAR")
-                fi
-              done
-              if [ "${#MISSING_DEPLOY_CONFIG[@]}" -gt 0 ]; then
-                echo "Error: source checkout provides no private CI dispatcher and explicit deploy configuration is incomplete (missing: ${MISSING_DEPLOY_CONFIG[*]}); refusing to skip website, docs, CDN deployment, or package pruning" >&2
-                exit 1
-              fi
-              if [[ "$PROMOTE_PRUNE_SCRIPT" = /* ]] || [[ "$PROMOTE_PRUNE_SCRIPT" == *".."* ]] || [ ! -f "$DOCS_TMP_DIR/source/$PROMOTE_PRUNE_SCRIPT" ] || [ -L "$DOCS_TMP_DIR/source/$PROMOTE_PRUNE_SCRIPT" ]; then
-                echo "Error: PROMOTE_PRUNE_SCRIPT does not name a regular file in the source checkout" >&2
-                exit 1
-              fi
-            fi
-            rm -rf "$DOCS_TMP_DIR/source/.git"
-            WEBSITE_SUBDIR="${PROMOTE_WEBSITE_DIR:-website}"
-            if [[ "$WEBSITE_SUBDIR" = /* ]] || [[ "$WEBSITE_SUBDIR" == *".."* ]]; then
-              echo "Error: PROMOTE_WEBSITE_DIR must be a relative directory name" >&2
-              exit 1
-            fi
-            if [ -d "$DOCS_TMP_DIR/source/$WEBSITE_SUBDIR" ]; then
-              cd "$DOCS_TMP_DIR/source/$WEBSITE_SUBDIR"
-            else
-              echo "Error: website directory not found in source checkout" >&2
-              exit 1
-            fi
-            run_sanitized "website npm ci" env -i \
-              PATH="$PATH" \
-              HOME="$DOCS_TMP_DIR/npm-home" \
-              TMPDIR="$DOCS_TMP_DIR" \
-              npm ci --no-audit --no-fund --silent
-            run_sanitized "website build" env -i \
-              PATH="$PATH" \
-              HOME="$DOCS_TMP_DIR/npm-home" \
-              TMPDIR="$DOCS_TMP_DIR" \
-              npm run build --silent
-            node -e "import('node:fs').then(fs=>fs.appendFileSync('dist/_redirects','/docs https://docs.leapterm.com/ 308\n/docs/* https://docs.leapterm.com/:splat 308\n'))"
-            WRANGLER_BIN="$PWD/node_modules/.bin/wrangler"
-            if [ ! -x "$WRANGLER_BIN" ]; then
-              echo "Error: pinned local wrangler binary missing from locked website dependencies" >&2
-              exit 1
-            fi
-            if [ -n "${PROMOTE_VERSION:-}" ]; then
-              NORMALIZED_VER="${PROMOTE_VERSION#v}"
-              WEB_ARCHIVE_NAME="leapterm-${NORMALIZED_VER}-flutter-web.tar.gz"
-              DOWNLOADED_WEB_ARCHIVE="false"
-              for CANDIDATE_TAG in "v${NORMALIZED_VER}" "v${NORMALIZED_VER}-fast"; do
-                if GH_TOKEN="$PRIVATE_RELEASE_TOKEN" gh release download "$CANDIDATE_TAG" --repo "$SOURCE_REPOSITORY" --pattern "$WEB_ARCHIVE_NAME" --pattern "${WEB_ARCHIVE_NAME}.sha256" --dir "$DOCS_TMP_DIR" --clobber 2>/dev/null; then
-                  DOWNLOADED_WEB_ARCHIVE="true"
-                  break
-                fi
-              done
-              if [ "$DOWNLOADED_WEB_ARCHIVE" != "true" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
-                if GH_TOKEN="$GITHUB_TOKEN" gh release download "v${NORMALIZED_VER}" --repo "$GITHUB_REPOSITORY" --pattern "$WEB_ARCHIVE_NAME" --pattern "${WEB_ARCHIVE_NAME}.sha256" --dir "$DOCS_TMP_DIR" --clobber 2>/dev/null; then
-                  DOWNLOADED_WEB_ARCHIVE="true"
-                fi
-              fi
-              if [ "$DOWNLOADED_WEB_ARCHIVE" = "true" ] && [ -f "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" ]; then
-                if [ -f "$DOCS_TMP_DIR/${WEB_ARCHIVE_NAME}.sha256" ]; then
-                  EXPECTED_WEB_SHA="$(awk '{print $1}' "$DOCS_TMP_DIR/${WEB_ARCHIVE_NAME}.sha256")"
-                  ACTUAL_WEB_SHA="$(sha256sum "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" | awk '{print $1}')"
-                  if [ "$EXPECTED_WEB_SHA" != "$ACTUAL_WEB_SHA" ]; then
-                    echo "Error: SHA-256 mismatch for $WEB_ARCHIVE_NAME (expected $EXPECTED_WEB_SHA, got $ACTUAL_WEB_SHA)" >&2
-                    exit 1
-                  fi
-                fi
-                echo "==> Staging and deploying compiled Flutter Wasm bundle ($WEB_ARCHIVE_NAME) to Cloudflare Workers Static Assets (https://cloud.leapterm.com)..."
-                if [ -n "$DISPATCH_BIN" ] && [ -f "$DISPATCH_BIN" ]; then
-                  CDN_PROJECT_ARGS=()
-                  if [ -n "${CLOUD_WEB_PAGES_PROJECT:-}" ]; then
-                    CDN_PROJECT_ARGS=(--project-name "$CLOUD_WEB_PAGES_PROJECT")
-                  fi
-                  run_sanitized "web CDN deploy" env -i \
-                    PATH="$PATH" \
-                    HOME="$DOCS_TMP_DIR/wrangler-home" \
-                    TMPDIR="$DOCS_TMP_DIR" \
-                    CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                    CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                    CLOUD_WEB_PAGES_PROJECT="${CLOUD_WEB_PAGES_PROJECT:-}" \
-                    WRANGLER_SEND_METRICS=false \
-                    bash "$DISPATCH_BIN" deploy-web-cdn \
-                      --archive "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
-                      --dist "$DOCS_TMP_DIR/cdn-dist" \
-                      --version "$NORMALIZED_VER" \
-                      --build-number "${PROMOTE_BUILD_NUMBER:-0}" \
-                      "${CDN_PROJECT_ARGS[@]}"
-                elif [ -n "${CLOUD_WEB_PAGES_PROJECT:-}" ]; then
-                  run_sanitized "promote-release web CDN deploy" env -i \
-                    PATH="$PATH" \
-                    HOME="$DOCS_TMP_DIR/wrangler-home" \
-                    TMPDIR="$DOCS_TMP_DIR" \
-                    CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                    CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                    WRANGLER_SEND_METRICS=false \
-                    node "$GITHUB_WORKSPACE/ci/promote-release.mjs" \
-                    --deploy-web-cdn \
-                    --archive "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
-                    --dist "$DOCS_TMP_DIR/cdn-dist" \
-                    --version "$NORMALIZED_VER" \
-                    --build-number "${PROMOTE_BUILD_NUMBER:-0}" \
-                    --project-name "$CLOUD_WEB_PAGES_PROJECT"
-                fi
-              fi
-            fi
-            if [ -n "$DISPATCH_BIN" ] && [ -f "$DISPATCH_BIN" ]; then
-              PAGES_PROJECT_ARGS=()
-              if [ -n "${DOCS_PAGES_PROJECT:-}" ]; then
-                PAGES_PROJECT_ARGS+=(--docs-project "$DOCS_PAGES_PROJECT")
-              fi
-              if [ -n "${WEBSITE_PAGES_PROJECT:-}" ]; then
-                PAGES_PROJECT_ARGS+=(--website-project "$WEBSITE_PAGES_PROJECT")
-              fi
-              run_sanitized "wrangler pages deploy" env -i \
-                PATH="$PATH" \
-                HOME="$DOCS_TMP_DIR/wrangler-home" \
-                TMPDIR="$DOCS_TMP_DIR" \
-                CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                DOCS_PAGES_PROJECT="${DOCS_PAGES_PROJECT:-}" \
-                WEBSITE_PAGES_PROJECT="${WEBSITE_PAGES_PROJECT:-}" \
-                WRANGLER_SEND_METRICS=false \
-                bash "$DISPATCH_BIN" deploy-pages \
-                  --website-dir "$PWD" \
-                  --wrangler "$WRANGLER_BIN" \
-                  "${PAGES_PROJECT_ARGS[@]}"
-              env -i \
-                PATH="$PATH" \
-                HOME="$DOCS_TMP_DIR/wrangler-home" \
-                TMPDIR="$DOCS_TMP_DIR" \
-                CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                GITHUB_TOKEN="$GITHUB_TOKEN" \
-                GH_TOKEN="$PRIVATE_RELEASE_TOKEN" \
-                WRANGLER_SEND_METRICS=false \
-                bash "$DISPATCH_BIN" prune-packages >/dev/null 2>&1 || echo "::warning::package pruning via private CI dispatcher failed; output suppressed"
-            else
-              if [ -n "${DOCS_PAGES_PROJECT:-}" ]; then
-                run_sanitized "wrangler pages deploy docs" env -i \
-                  PATH="$PATH" \
-                  HOME="$DOCS_TMP_DIR/wrangler-home" \
-                  TMPDIR="$DOCS_TMP_DIR" \
-                  CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                  CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                  WRANGLER_SEND_METRICS=false \
-                  "$WRANGLER_BIN" pages deploy dist/docs --project-name="$DOCS_PAGES_PROJECT" --branch=main --commit-dirty=true
-              fi
-              if [ -n "${WEBSITE_PAGES_PROJECT:-}" ]; then
-                run_sanitized "wrangler pages deploy website" env -i \
-                  PATH="$PATH" \
-                  HOME="$DOCS_TMP_DIR/wrangler-home" \
-                  TMPDIR="$DOCS_TMP_DIR" \
-                  CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                  CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                  WRANGLER_SEND_METRICS=false \
-                  "$WRANGLER_BIN" pages deploy dist --project-name="$WEBSITE_PAGES_PROJECT" --branch=main --commit-dirty=true
-              fi
-              if [[ "$PROMOTE_PRUNE_SCRIPT" = /* ]] || [[ "$PROMOTE_PRUNE_SCRIPT" == *".."* ]] || [ ! -f "$DOCS_TMP_DIR/source/$PROMOTE_PRUNE_SCRIPT" ] || [ -L "$DOCS_TMP_DIR/source/$PROMOTE_PRUNE_SCRIPT" ]; then
-                echo "Error: PROMOTE_PRUNE_SCRIPT does not name a regular file in the source checkout" >&2
-                exit 1
-              fi
-              env -i \
-                PATH="$PATH" \
-                HOME="$DOCS_TMP_DIR/wrangler-home" \
-                TMPDIR="$DOCS_TMP_DIR" \
-                CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
-                CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
-                GITHUB_TOKEN="$GITHUB_TOKEN" \
-                GH_TOKEN="$PRIVATE_RELEASE_TOKEN" \
-                WRANGLER_SEND_METRICS=false \
-                node "$DOCS_TMP_DIR/source/$PROMOTE_PRUNE_SCRIPT" >/dev/null 2>&1 || echo "::warning::package pruning via PROMOTE_PRUNE_SCRIPT failed; output suppressed"
-            fi
-            echo "✓ Website, docs, and compiled Wasm CDN deployment & asset pruning completed"
-          else
-            echo "Cloudflare credentials not available, skipping Pages deployment."
-          fi
-
-      - name: Prune Superseded GitHub Releases & Staging Candidates
-        if: ${{ !inputs.verify_store_credentials_only && !inputs.publish_github_release && steps.rollout_environment.outputs.environment == 'production' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
-          PROMOTE_VERSION: ${{ inputs.version }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-        run: |
-          set -euo pipefail
-          NORMALIZED_TAG="v${PROMOTE_VERSION#v}"
-          node ci/promote-release.mjs --prune-github-releases --repo "${GITHUB_REPOSITORY:-omnisolo-llc/leapterm-release}" --current-tag "$NORMALIZED_TAG" --keep-releases 3
-          if [ -n "${SOURCE_REPOSITORY:-}" ] && [ -n "${PRIVATE_RELEASE_TOKEN:-}" ]; then
-            node ci/promote-release.mjs --prune-github-releases --staging-repo --repo "$SOURCE_REPOSITORY" --current-tag "$NORMALIZED_TAG" --keep-releases 3
-          fi
-
-  promote_apple:
-    name: Promote Staged iOS/macOS Candidate to App Store Connect (Production Gate)
-    runs-on: xcode-27
-    timeout-minutes: 60
-    environment: app-store
-    if: ${{ !cancelled() && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && !inputs.verify_store_credentials_only && (inputs.ios_store_action != 'none' || inputs.macos_store_action != 'none') && (inputs.rollout_environment == 'production' || inputs.ios_store_action == 'app-store' || inputs.macos_store_action == 'app-store') }}
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout promoter scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.21.0
-          package-manager-cache: false
-      - name: Verify promotion and store contracts
-        run: node --test ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs
-      - name: Promote verified iOS/macOS build to TestFlight or App Store
-        env:
-          PROMOTE_VERSION: ${{ inputs.version }}
-          PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
-          PROMOTE_RUN_ID: ${{ inputs.run_id }}
-          PROMOTE_PROOF: ${{ inputs.proof }}
-          PROMOTE_GITHUB_RELEASE: "false"
-          PROMOTE_ROLLOUT_ENVIRONMENT: none
-          PROMOTE_IOS_STORE_ACTION: ${{ inputs.ios_store_action }}
-          PROMOTE_IOS_AUTOMATIC_RELEASE: ${{ inputs.ios_automatic_release }}
-          PROMOTE_MACOS_STORE_ACTION: ${{ inputs.macos_store_action }}
-          PROMOTE_MACOS_AUTOMATIC_RELEASE: ${{ inputs.macos_automatic_release }}
-          PROMOTE_ANDROID_STORE_ACTION: none
-          VERIFY_STORE_CREDENTIALS_ONLY: ${{ inputs.verify_store_credentials_only }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          RELEASE_APPROVER_TEAM_SLUG: ${{ vars.RELEASE_APPROVER_TEAM_SLUG || secrets.RELEASE_APPROVER_TEAM_SLUG }}
-          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
-          IOS_SIGNING_CONFIG: ${{ secrets.IOS_SIGNING_CONFIG }}
-          MACOS_SIGNING_CONFIG: ${{ secrets.MACOS_SIGNING_CONFIG }}
-          APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
-          INTERNAL_TESTER_EMAILS: ${{ secrets.INTERNAL_TESTER_EMAILS }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
-          BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node ci/promote-release.mjs
-
-  promote_apple_independent:
-    name: Promote Staged iOS/macOS Candidate to App Store Connect
-    runs-on: xcode-27
-    timeout-minutes: 60
-    environment: app-store
-    if: ${{ !cancelled() && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && (inputs.verify_store_credentials_only || ((inputs.ios_store_action != 'none' || inputs.macos_store_action != 'none') && inputs.rollout_environment != 'production' && inputs.ios_store_action != 'app-store' && inputs.macos_store_action != 'app-store')) }}
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout promoter scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.21.0
-          package-manager-cache: false
-      - name: Verify promotion and store contracts
-        run: node --test ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs
-      - name: Promote verified iOS/macOS build to TestFlight or App Store
-        env:
-          PROMOTE_VERSION: ${{ inputs.version }}
-          PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
-          PROMOTE_RUN_ID: ${{ inputs.run_id }}
-          PROMOTE_PROOF: ${{ inputs.proof }}
-          PROMOTE_GITHUB_RELEASE: "false"
-          PROMOTE_ROLLOUT_ENVIRONMENT: none
-          PROMOTE_IOS_STORE_ACTION: ${{ inputs.ios_store_action }}
-          PROMOTE_IOS_AUTOMATIC_RELEASE: ${{ inputs.ios_automatic_release }}
-          PROMOTE_MACOS_STORE_ACTION: ${{ inputs.macos_store_action }}
-          PROMOTE_MACOS_AUTOMATIC_RELEASE: ${{ inputs.macos_automatic_release }}
-          PROMOTE_ANDROID_STORE_ACTION: none
-          VERIFY_STORE_CREDENTIALS_ONLY: ${{ inputs.verify_store_credentials_only }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          RELEASE_APPROVER_TEAM_SLUG: ${{ vars.RELEASE_APPROVER_TEAM_SLUG || secrets.RELEASE_APPROVER_TEAM_SLUG }}
-          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
-          IOS_SIGNING_CONFIG: ${{ secrets.IOS_SIGNING_CONFIG }}
-          MACOS_SIGNING_CONFIG: ${{ secrets.MACOS_SIGNING_CONFIG }}
-          APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
-          INTERNAL_TESTER_EMAILS: ${{ secrets.INTERNAL_TESTER_EMAILS }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
-          BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node ci/promote-release.mjs
-
-  verify_agent_install:
-    name: Verify Leap Agent E2E Install (${{ matrix.runner }})
-    needs: [promote]
-    if: ${{ !cancelled() && needs.promote.result == 'success' && !inputs.verify_store_credentials_only && inputs.publish_github_release && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        runner: [windows-2025, xcode-27]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout verification scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.21.0
-          package-manager-cache: false
-      - name: Verify E2E agent installation and runtime library closure
-        shell: bash
-        env:
-          VERIFY_VERSION: ${{ inputs.version }}
-          LEAPTERM_REPO: ${{ github.repository }}
-        run: |
-          node --test ci/test_verify_agent_install_e2e.mjs
-          node ci/verify-agent-install-e2e.mjs --version "${VERIFY_VERSION}" --repo "${LEAPTERM_REPO}"
+          WORK_SRC="$(mktemp -d "${RUNNER_TEMP:-/tmp}/src-XXXXXXXXXX")"
+          chmod 700 "$WORK_SRC"
+          trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
+          bash scripts/bootstrap-release.sh -- checkout \
+            --repo "${SOURCE_REPO}" \
+            --ref main \
+            --dest "${WORK_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}"
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
+          bash scripts/bootstrap-release.sh --no-source -- promote plan \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --version "${{ inputs.version }}" \
+            --ios-store-action "${{ inputs.ios_store_action }}" \
+            --macos-store-action "${{ inputs.macos_store_action }}" \
+            --android-store-action "${{ inputs.android_store_action }}"

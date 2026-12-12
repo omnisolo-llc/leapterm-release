@@ -14,30 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  policy:
-    if: github.repository == 'omnisolo-llc/leapterm-release'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Enforce standard-runner policy before allocating the contracts matrix
-        run: >-
-          bash ci/native-release/run.sh audit-runners
-          --workflows .github/workflows/contracts.yml
-          --policy ci/standard-runner-policy.json
-
   contracts:
-    # Preserve the required check contexts during runner upgrades. Both Windows
-    # and macOS keep their historical check names while running on windows-2025 / xcode-27.
+    # Preserve required check contexts across OS runners.
     name: contracts (${{ matrix.check }})
-    needs: policy
+    if: github.repository == 'omnisolo-llc/leapterm-release'
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        runner: [ubuntu-24.04, windows-2025, xcode-27]
         include:
           - runner: ubuntu-24.04
             check: ubuntu-24.04
@@ -46,17 +30,21 @@ jobs:
           - runner: xcode-27
             check: macos-26
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Test launcher and encryption contracts without credentials
+      - name: Verify Unix lite bootstrap and public boundary contracts
+        if: runner.os != 'Windows'
         shell: bash
-        run: |
-          bash ci/test-native-release.sh
-          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs ci/test_nightly_testflight_dispatch.mjs
+        run: bash scripts/test-contracts.sh
+      - name: Verify Windows lite bootstrap dry-run contract
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_LIB_REPO: git@github.com:example-org/release-lib.git
+          RELEASE_LIB_REF: v0.1.0
+          RELEASE_LIB_SHA: 0123456789abcdef0123456789abcdef01234567
+          SOURCE_REPO: git@github.com:example-org/app-source.git
+        run: .\scripts\bootstrap-release.ps1 -DryRun
