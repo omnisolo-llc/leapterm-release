@@ -132,3 +132,43 @@ fn sigterm_unwinds_private_temp_and_kills_child_group() {
     assert!(!runner.wait().unwrap().success());
     assert!(!Path::new(&private).exists());
 }
+#[test]
+#[cfg(unix)]
+fn timeout_stops_child_and_flushes_partial_output_to_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("task.log");
+    let marker = temp.path().join("survived");
+    let mut log = fs::File::create(&path).unwrap();
+    let script = format!(
+        "printf 'partial stdout before timeout\\n'; printf 'partial stderr before timeout\\n' >&2; sleep 30; printf 'alive' > '{}'",
+        marker.display()
+    );
+    let start = Instant::now();
+    let error = process::run(
+        Path::new("/bin/sh"),
+        &["-c".into(), script],
+        temp.path(),
+        &Environment::new(),
+        Duration::from_millis(500),
+        Some(&mut log),
+    )
+    .unwrap_err();
+    assert_eq!(error, "Build command timed out");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "Timed-out child must stop promptly"
+    );
+    let captured = fs::read_to_string(&path).unwrap();
+    assert!(
+        captured.contains("partial stdout before timeout\n"),
+        "missing partial stdout in log: {captured:?}"
+    );
+    assert!(
+        captured.contains("partial stderr before timeout\n"),
+        "missing partial stderr in log: {captured:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "Timed-out child must not continue running"
+    );
+}
