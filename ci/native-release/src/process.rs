@@ -291,6 +291,15 @@ pub fn run(
             }
         }
         if start.elapsed() > timeout {
+            guard.stop();
+            if let Some(log) = log.as_mut() {
+                for stream in [&stdout, &stderr] {
+                    if let Ok(Ok(bytes)) = stream.recv_timeout(Duration::from_secs(2)) {
+                        let _ = log.write_all(&bytes);
+                    }
+                }
+                let _ = log.flush();
+            }
             return Err("Build command timed out");
         }
         thread::sleep(Duration::from_millis(25));
