@@ -388,7 +388,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
-          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
       - name: Verify build without publishing
         id: public_candidates
         run: bash ci/native-release/run.sh verify-build
@@ -469,7 +469,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
-          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
       - name: Verify build without publishing
         id: public_candidates
         run: bash ci/native-release/run.sh verify-build
@@ -554,7 +554,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
-          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
       - name: Verify build without publishing
         id: public_candidates
         run: bash ci/native-release/run.sh verify-build
@@ -623,7 +623,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
-          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
       - name: Restore public Android NDK cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -693,7 +693,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
-          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
       - name: Restore public Playwright Chromium cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -762,7 +762,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
-          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900e553bc736ca19295fc09e3853e8e
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
       - name: Verify build without publishing
         id: public_candidates
         run: bash ci/native-release/run.sh verify-build

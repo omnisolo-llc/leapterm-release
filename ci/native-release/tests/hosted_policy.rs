@@ -1074,7 +1074,7 @@ fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_
             "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
             "        with:\n",
             "          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n",
-            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2-d3b14c876900\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990\n",
             "  android_track:\n",
             "    runs-on: ubuntu-24.04\n",
             "    environment: downloads\n",
@@ -1109,7 +1109,7 @@ fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_
             "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
             "        with:\n",
             "          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n",
-            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+            "          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3\n",
             "      - if: ${{ matrix.stage == 'web' }}\n",
             "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n",
             "        with:\n",
@@ -1141,7 +1141,7 @@ fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_
     put(
         bad.path(),
         ".github/workflows/release.yml",
-        "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n          restore-keys: public-toolchain-v1-\n",
+        "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3\n          restore-keys: public-toolchain-v1-\n",
     );
     rejected(bad.path(), "actions_storage_forbidden");
 
@@ -1159,7 +1159,7 @@ fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_
             priv_dir.path(),
             ".github/workflows/release.yml",
             &format!(
-                "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: {path_expr}\n          key: public-toolchain-v1-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-flutter-sdk-3.47.2\n"
+                "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: {path_expr}\n          key: public-toolchain-v1-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-flutter-sdk-3.50.3\n"
             ),
         );
         rejected(priv_dir.path(), "actions_storage_forbidden");
@@ -1169,11 +1169,11 @@ fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_
     for (wf_name, yaml) in [
         (
             "source-ci.yml",
-            "jobs:\n  source_ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+            "jobs:\n  source_ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3\n",
         ),
         (
             "release.yml",
-            "jobs:\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+            "jobs:\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3\n",
         ),
         (
             "release.yml",
@@ -1181,7 +1181,7 @@ fn reviewed_public_toolchain_cache_is_strictly_bounded_and_forbids_restore_keys_
         ),
         (
             "release.yml",
-            "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.47.2\n",
+            "jobs:\n  linux_track:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk\n          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3\n",
         ),
         (
             "release.yml",
