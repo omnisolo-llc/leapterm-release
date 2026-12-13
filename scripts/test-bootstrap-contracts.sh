@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batch 1 + Batch 2).
+# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batches 1–3).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,6 +35,7 @@ root = pathlib.Path(sys.argv[1])
 migrated_workflows = [
     root / ".github" / "workflows" / "tag-flow.yml",
     root / ".github" / "workflows" / "nightly-qa-longevity.yml",
+    root / ".github" / "workflows" / "nightly-testflight.yml",
 ]
 targets = [
     root / "scripts" / "bootstrap-release.sh",
@@ -98,9 +99,37 @@ for needle in (
 ):
     if needle not in qa_yml:
         errors.append(f"nightly-qa-longevity.yml missing expected parity directive: {needle}")
-for retired in ("ci/tag-flow-dispatch.mjs", "ci/nightly-qa-dispatch.mjs", "ci/test_nightly_qa_dispatch.mjs"):
+for retired in (
+    "ci/tag-flow-dispatch.mjs",
+    "ci/nightly-qa-dispatch.mjs",
+    "ci/test_nightly_qa_dispatch.mjs",
+    "ci/nightly-testflight-dispatch.mjs",
+    "ci/test_nightly_testflight_dispatch.mjs",
+    "ci/dispatch-common.mjs",
+):
     if (root / retired).exists():
-        errors.append(f"Retired Batch 1/2 script must not remain in public repo: {retired}")
+        errors.append(f"Retired Batch 1-3 script must not remain in public repo: {retired}")
+
+# Batch 3 nightly-testflight.yml parity & off-peak schedule checks
+tf_yml = (root / ".github" / "workflows" / "nightly-testflight.yml").read_text(encoding="utf-8")
+tf_cron = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", tf_yml)
+if not tf_cron:
+    errors.append("Expected 5-field cron expression in nightly-testflight.yml")
+else:
+    minute = int(tf_cron.group(1))
+    if not (0 < minute < 60):
+        errors.append(f"Expected off-hour cron minute in nightly-testflight.yml, got {minute}")
+for needle in (
+    "environment: downloads",
+    "environment: release-source-approval",
+    "REQUIRE_SOURCE_CI_GATE: 'true'",
+    "scripts/bootstrap-release.sh -- checkout",
+    "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+    "--target nightly-testflight-preflight",
+    "--target nightly-testflight-dispatch",
+):
+    if needle not in tf_yml:
+        errors.append(f"nightly-testflight.yml missing expected parity directive: {needle}")
 
 if errors:
     for e in errors:
@@ -108,4 +137,4 @@ if errors:
     sys.exit(1)
 PY
 
-echo "[bootstrap-contracts] All Batch 1 + Batch 2 bootstrap & public-boundary contracts passed."
+echo "[bootstrap-contracts] All Batches 1-3 bootstrap & public-boundary contracts passed."

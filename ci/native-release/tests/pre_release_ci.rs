@@ -433,8 +433,15 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
         .as_sequence()
         .unwrap()
         .iter()
-        .find(|s| s["run"].as_str() == Some("node ci/nightly-testflight-dispatch.mjs"))
+        .find(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("--target nightly-testflight-dispatch"))
+        })
         .unwrap();
+    let dispatch_run = dispatch_step["run"].as_str().unwrap();
+    assert!(dispatch_run.contains("scripts/bootstrap-release.sh -- checkout"));
+    assert!(dispatch_run.contains("unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO"));
     assert_eq!(
         dispatch_step["env"]["REQUIRE_SOURCE_CI_GATE"].as_str(),
         Some("true")
