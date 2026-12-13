@@ -122,11 +122,81 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
+      - name: Checkout private promotion engine
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          rm -rf "${PROMOTE_SRC}"
+          mkdir -p "${PROMOTE_SRC}"
+          chmod 700 "${PROMOTE_SRC}"
+          bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
+            --repo "${SOURCE_REPO}" \
+            --ref "${SOURCE_BRANCH}" \
+            --dest "${PROMOTE_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}" \
+            --sparse-path scripts
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
       - name: Verify promotion and leak-scanner contracts
-        run: node --test ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          LEAPTERM_RELEASE_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-contracts \
+            --strip-assets false
+          node --test ci/test_verify_agent_install_e2e.mjs
       - name: Resolve environment rollout from all promotion inputs
         id: rollout_environment
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           INPUT_ROLLOUT_ENVIRONMENT: ${{ inputs.rollout_environment }}
           INPUT_PUBLISH_GITHUB_RELEASE: ${{ inputs.publish_github_release }}
           INPUT_IOS_STORE_ACTION: ${{ inputs.ios_store_action }}
@@ -134,21 +204,28 @@ jobs:
           INPUT_ANDROID_STORE_ACTION: ${{ inputs.android_store_action }}
           INPUT_VERIFY_STORE_CREDENTIALS_ONLY: ${{ inputs.verify_store_credentials_only }}
         run: |
-          node --input-type=module <<'NODE'
-          import fs from 'node:fs';
-          import { resolveRolloutEnvironment } from './ci/promote-release.mjs';
-          const environment = resolveRolloutEnvironment({
-            rolloutEnvironment: process.env.INPUT_ROLLOUT_ENVIRONMENT,
-            publishGithubRelease: process.env.INPUT_PUBLISH_GITHUB_RELEASE === 'true',
-            iosStoreAction: process.env.INPUT_IOS_STORE_ACTION,
-            macosStoreAction: process.env.INPUT_MACOS_STORE_ACTION,
-            androidStoreAction: process.env.INPUT_ANDROID_STORE_ACTION,
-            verifyStoreCredentialsOnly: process.env.INPUT_VERIFY_STORE_CREDENTIALS_ONLY === 'true',
-          });
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `environment=${environment}\n`);
-          NODE
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-resolve-rollout \
+            --strip-assets false
       - name: Promote verified public release, Play Store track, and environment rollout
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           PROMOTE_VERSION: ${{ inputs.version }}
           PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
           PROMOTE_RUN_ID: ${{ inputs.run_id }}
@@ -183,7 +260,14 @@ jobs:
           ADMIN_OPERATOR_ROLES: ${{ secrets.ADMIN_OPERATOR_ROLES }}
           INTERNAL_TESTER_EMAILS: ${{ secrets.INTERNAL_TESTER_EMAILS }}
           PROMOTE_SOURCE_SHA_OUT: ${{ runner.temp }}/promoted-source-sha.txt
-        run: node ci/promote-release.mjs
+        run: |
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-release \
+            --strip-assets false
 
       - name: Verify promoted leap-agent installation and runtime library closure across all platforms
         if: ${{ !inputs.verify_store_credentials_only && inputs.publish_github_release }}
@@ -195,6 +279,19 @@ jobs:
       - name: Deploy Website, Docs & Compiled Web CDN to Cloudflare Pages
         if: ${{ !inputs.verify_store_credentials_only && (inputs.deploy_docs || inputs.publish_github_release || steps.rollout_environment.outputs.environment != 'none') }}
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -388,16 +485,33 @@ jobs:
                     PATH="$PATH" \
                     HOME="$DOCS_TMP_DIR/wrangler-home" \
                     TMPDIR="$DOCS_TMP_DIR" \
+                    RUNNER_TEMP="$RUNNER_TEMP" \
+                    RUSTUP_HOME="${RUSTUP_HOME:-}" \
+                    RELEASE_LIB_REPO="$RELEASE_LIB_REPO" \
+                    RELEASE_LIB_REF="$RELEASE_LIB_REF" \
+                    RELEASE_LIB_SHA="$RELEASE_LIB_SHA" \
+                    RELEASE_LIB_DEPLOY_KEY="$RELEASE_LIB_DEPLOY_KEY" \
+                    RELEASE_LIB_KNOWN_HOSTS="$RELEASE_LIB_KNOWN_HOSTS" \
+                    RELEASE_LIB_OCI_IMAGE="${RELEASE_LIB_OCI_IMAGE:-}" \
+                    RELEASE_LIB_OCI_TAG="${RELEASE_LIB_OCI_TAG:-}" \
+                    RELEASE_LIB_OCI_USERNAME="${RELEASE_LIB_OCI_USERNAME:-}" \
+                    RELEASE_LIB_OCI_TOKEN="${RELEASE_LIB_OCI_TOKEN:-}" \
+                    RELEASE_LIB_BIN_SHA256="${RELEASE_LIB_BIN_SHA256:-}" \
+                    RELEASE_LIB_BIN_REQUIRED="${RELEASE_LIB_BIN_REQUIRED:-}" \
+                    RELEASE_LIB_BIN_TOKEN="${RELEASE_LIB_BIN_TOKEN:-}" \
                     CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" \
                     CLOUDFLARE_ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID" \
                     WRANGLER_SEND_METRICS=false \
-                    node "$GITHUB_WORKSPACE/ci/promote-release.mjs" \
-                    --deploy-web-cdn \
-                    --archive "$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
-                    --dist "$DOCS_TMP_DIR/cdn-dist" \
-                    --version "$NORMALIZED_VER" \
-                    --build-number "${PROMOTE_BUILD_NUMBER:-0}" \
-                    --project-name "$CLOUD_WEB_PAGES_PROJECT"
+                    PROMOTE_CDN_ARCHIVE="$DOCS_TMP_DIR/$WEB_ARCHIVE_NAME" \
+                    PROMOTE_CDN_DIST="$DOCS_TMP_DIR/cdn-dist" \
+                    PROMOTE_VERSION="$NORMALIZED_VER" \
+                    PROMOTE_BUILD_NUMBER="${PROMOTE_BUILD_NUMBER:-0}" \
+                    CLOUD_WEB_PAGES_PROJECT="$CLOUD_WEB_PAGES_PROJECT" \
+                    bash "$GITHUB_WORKSPACE/scripts/bootstrap-release.sh" --no-source -- pipeline run \
+                      --manifest "${RUNNER_TEMP}/promote-src/${RELEASE_MANIFEST_PATH}" \
+                      --source-root "${RUNNER_TEMP}/promote-src" \
+                      --target promote-deploy-web-cdn \
+                      --strip-assets false
                 fi
               fi
             fi
@@ -476,6 +590,19 @@ jobs:
       - name: Prune Superseded GitHub Releases & Staging Candidates
         if: ${{ !inputs.verify_store_credentials_only && !inputs.publish_github_release && steps.rollout_environment.outputs.environment == 'production' }}
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
@@ -483,11 +610,33 @@ jobs:
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
         run: |
           set -euo pipefail
-          NORMALIZED_TAG="v${PROMOTE_VERSION#v}"
-          node ci/promote-release.mjs --prune-github-releases --repo "${GITHUB_REPOSITORY:-omnisolo-llc/leapterm-release}" --current-tag "$NORMALIZED_TAG" --keep-releases 3
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          export PROMOTE_CURRENT_TAG="v${PROMOTE_VERSION#v}"
+          export PROMOTE_KEEP_RELEASES="3"
+          (
+            unset PRIVATE_RELEASE_TOKEN SOURCE_REPOSITORY
+            export PROMOTE_PRUNE_REPO="${GITHUB_REPOSITORY:-omnisolo-llc/leapterm-release}"
+            bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+              --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+              --source-root "${PROMOTE_SRC}" \
+              --target promote-prune-public-releases \
+              --strip-assets false
+          )
           if [ -n "${SOURCE_REPOSITORY:-}" ] && [ -n "${PRIVATE_RELEASE_TOKEN:-}" ]; then
-            node ci/promote-release.mjs --prune-github-releases --staging-repo --repo "$SOURCE_REPOSITORY" --current-tag "$NORMALIZED_TAG" --keep-releases 3
+            (
+              unset GITHUB_TOKEN GH_TOKEN
+              export PROMOTE_PRUNE_REPO="${SOURCE_REPOSITORY}"
+              bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+                --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+                --source-root "${PROMOTE_SRC}" \
+                --target promote-prune-staging-releases \
+                --strip-assets false
+            )
           fi
+
+      - name: Clean up private promotion checkout
+        if: ${{ always() }}
+        run: rm -rf "${RUNNER_TEMP}/promote-src" "${RUNNER_TEMP}/promoted-source-sha.txt"
 
   promote_apple:
     name: Promote Staged iOS/macOS Candidate to App Store Connect (Production Gate)
@@ -507,10 +656,80 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
+      - name: Checkout private promotion engine
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          rm -rf "${PROMOTE_SRC}"
+          mkdir -p "${PROMOTE_SRC}"
+          chmod 700 "${PROMOTE_SRC}"
+          bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
+            --repo "${SOURCE_REPO}" \
+            --ref "${SOURCE_BRANCH}" \
+            --dest "${PROMOTE_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}" \
+            --sparse-path scripts
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
       - name: Verify promotion and store contracts
-        run: node --test ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          LEAPTERM_RELEASE_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-contracts \
+            --strip-assets false
+          node --test ci/test_verify_agent_install_e2e.mjs
       - name: Promote verified iOS/macOS build to TestFlight or App Store
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           PROMOTE_VERSION: ${{ inputs.version }}
           PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
           PROMOTE_RUN_ID: ${{ inputs.run_id }}
@@ -535,7 +754,17 @@ jobs:
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node ci/promote-release.mjs
+        run: |
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-apple \
+            --strip-assets false
+      - name: Clean up private promotion checkout
+        if: ${{ always() }}
+        run: rm -rf "${RUNNER_TEMP}/promote-src"
 
   promote_apple_independent:
     name: Promote Staged iOS/macOS Candidate to App Store Connect
@@ -555,10 +784,80 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
+      - name: Checkout private promotion engine
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          rm -rf "${PROMOTE_SRC}"
+          mkdir -p "${PROMOTE_SRC}"
+          chmod 700 "${PROMOTE_SRC}"
+          bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
+            --repo "${SOURCE_REPO}" \
+            --ref "${SOURCE_BRANCH}" \
+            --dest "${PROMOTE_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}" \
+            --sparse-path scripts
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
       - name: Verify promotion and store contracts
-        run: node --test ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          LEAPTERM_RELEASE_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-contracts \
+            --strip-assets false
+          node --test ci/test_verify_agent_install_e2e.mjs
       - name: Promote verified iOS/macOS build to TestFlight or App Store
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           PROMOTE_VERSION: ${{ inputs.version }}
           PROMOTE_BUILD_NUMBER: ${{ inputs.build_number }}
           PROMOTE_RUN_ID: ${{ inputs.run_id }}
@@ -583,7 +882,17 @@ jobs:
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node ci/promote-release.mjs
+        run: |
+          set -euo pipefail
+          PROMOTE_SRC="${RUNNER_TEMP}/promote-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${PROMOTE_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${PROMOTE_SRC}" \
+            --target promote-apple \
+            --strip-assets false
+      - name: Clean up private promotion checkout
+        if: ${{ always() }}
+        run: rm -rf "${RUNNER_TEMP}/promote-src"
 
   verify_agent_install:
     name: Verify Leap Agent E2E Install (${{ matrix.runner }})

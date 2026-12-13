@@ -90,7 +90,7 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy --no-self-update
           bash scripts/test-bootstrap-contracts.sh
           bash ci/test-native-release.sh
-          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs
+          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_publish_agent_repo.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs
 
   dispatch_nightly_qa:
     name: Dispatch Source CI Matrix & Build-Only Multi-Platform Verification
@@ -156,11 +156,13 @@ jobs:
             --ref main \
             --dest "${WORK_SRC}" \
             --sparse-path "${RELEASE_MANIFEST_PATH}" \
-            --sparse-path scripts/release/dispatch-common.mjs \
-            --sparse-path scripts/release/nightly-qa-dispatch.mjs \
-            --sparse-path scripts/release/test_nightly_qa_dispatch.mjs
+            --sparse-path scripts
           unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
-          node --test "${WORK_SRC}/scripts/release/test_nightly_qa_dispatch.mjs"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${WORK_SRC}" \
+            --target nightly-qa-contracts \
+            --strip-assets false
           bash scripts/bootstrap-release.sh --no-source -- pipeline run \
             --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
             --source-root "${WORK_SRC}" \
