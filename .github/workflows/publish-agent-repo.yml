@@ -38,7 +38,7 @@ jobs:
     if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
     environment: downloads
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -47,6 +47,10 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       architectures: ${{ steps.resolve.outputs.architectures }}
     steps:
+      - name: Checkout bootstrap scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -59,8 +63,21 @@ jobs:
           INPUT_SOURCE_REF: ${{ inputs.source_ref || 'main' }}
           INPUT_ARCHITECTURES: ${{ inputs.architectures || 'amd64,arm64' }}
           PUBLIC_CI_DISPATCH: ${{ secrets.PUBLIC_CI_DISPATCH || vars.PUBLIC_CI_DISPATCH }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           umask 077
@@ -71,22 +88,14 @@ jobs:
           WORK_ROOT="$(realpath -e "$(mktemp -d "${RUNNER_TEMP}/leap-agent-resolve-XXXXXX")")"
           chmod 700 "$WORK_ROOT"
           trap 'rm -rf "$WORK_ROOT"' EXIT
-          umask 022
           SRC_DIR="$(realpath -m "$WORK_ROOT/source")"
-          git init -q "$SRC_DIR"
-          git -C "$SRC_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
-          GIT_AUTH="$(printf 'x-access-token:%s' "$PRIVATE_RELEASE_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${GIT_AUTH}"
-          env \
-            GIT_TERMINAL_PROMPT=0 \
-            GIT_CONFIG_NOSYSTEM=1 \
-            GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH}" \
-            git -C "$SRC_DIR" fetch --depth=1 -q origin "$INPUT_SOURCE_REF"
-          unset GIT_AUTH
-          git -C "$SRC_DIR" checkout --detach -q FETCH_HEAD
+          bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
+            --strip-git false \
+            --repo "${SOURCE_REPO}" \
+            --ref "${INPUT_SOURCE_REF}" \
+            --dest "${SRC_DIR}" >/dev/null
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
           RESOLVED_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
           echo "::add-mask::${RESOLVED_SHA}"
           if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -171,7 +180,7 @@ jobs:
             musl_target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout publisher scripts
+      - name: Checkout bootstrap scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -207,7 +216,48 @@ jobs:
             printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
             sudo apparmor_parser -r /etc/apparmor.d/bwrap 2>/dev/null || true
           fi
-      - name: Build and stage Linux agent candidate packages
+      - name: Checkout pinned private source
+        env:
+          INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
+          INPUT_SOURCE_REF: ${{ needs.resolve.outputs.source_sha }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_OCI_IMAGE || '' }}
+          RELEASE_LIB_OCI_TAG: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && vars.RELEASE_LIB_OCI_TAG || '' }}
+          RELEASE_LIB_OCI_USERNAME: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_OCI_USERNAME || '' }}
+          RELEASE_LIB_OCI_TOKEN: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_OCI_TOKEN || '' }}
+          RELEASE_LIB_BIN_SHA256: ${{ matrix.arch == 'amd64' && vars.RELEASE_LIB_BIN_SHA256 || vars.RELEASE_LIB_BIN_SHA256_ARM64 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_BIN_TOKEN || '' }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ ",${INPUT_ARCHITECTURES}," != *",${MATRIX_ARCH},"* ]]; then
+            echo "Skipping ${MATRIX_ARCH} (not in ${INPUT_ARCHITECTURES})"
+            exit 0
+          fi
+          WORK_ROOT="${RUNNER_TEMP}/leap-agent-build"
+          rm -rf "$WORK_ROOT"
+          mkdir -p "$WORK_ROOT"
+          chmod 700 "$WORK_ROOT"
+          SRC_DIR="$(realpath -m "$WORK_ROOT/source")"
+          bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
+            --strip-git false \
+            --repo "${SOURCE_REPO}" \
+            --ref "${INPUT_SOURCE_REF}" \
+            --expected-sha "${INPUT_SOURCE_REF}" \
+            --dest "${SRC_DIR}" >/dev/null
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
+          chmod -R g+rX,o+rX "$SRC_DIR"
+      - name: Build Linux agent candidate packages
         env:
           INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
           INPUT_VERSION: ${{ needs.resolve.outputs.version }}
@@ -216,27 +266,19 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_TARGET: ${{ matrix.target }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
           LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
           PUBLIC_CI_DISPATCH: ${{ secrets.PUBLIC_CI_DISPATCH || vars.PUBLIC_CI_DISPATCH }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
-          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
-          AGENT_STORAGE_CONFIG: ${{ secrets.OMNI_AGENT_STORAGE_CONFIG }}
         run: |
           set -euo pipefail
-          umask 077
           if [[ ",${INPUT_ARCHITECTURES}," != *",${MATRIX_ARCH},"* ]]; then
             echo "Skipping ${MATRIX_ARCH} (not in ${INPUT_ARCHITECTURES})"
             exit 0
           fi
-          WORK_ROOT="$(realpath -e "$(mktemp -d "${RUNNER_TEMP}/leap-agent-build-XXXXXX")")"
-          chmod 700 "$WORK_ROOT"
-          trap 'rm -rf "$WORK_ROOT"' EXIT
           umask 022
+          WORK_ROOT="$(realpath -e "${RUNNER_TEMP}/leap-agent-build")"
           TMP_DIR="$(realpath -m "$WORK_ROOT/tmp")"
-          SRC_DIR="$(realpath -m "$WORK_ROOT/source")"
+          SRC_DIR="$(realpath -e "$WORK_ROOT/source")"
           OUT_DIR="$(realpath -m "$WORK_ROOT/out")"
           PKG_WORK="$(realpath -m "$WORK_ROOT/pkg-work")"
           FREERDP_PREFIX="$(realpath -m "$WORK_ROOT/freerdp")"
@@ -244,20 +286,6 @@ jobs:
           chmod 700 "$PKG_WORK"
           export TMPDIR="$TMP_DIR"
 
-          git init -q "$SRC_DIR"
-          git -C "$SRC_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
-          GIT_AUTH="$(printf 'x-access-token:%s' "$PRIVATE_RELEASE_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${GIT_AUTH}"
-          env \
-            GIT_TERMINAL_PROMPT=0 \
-            GIT_CONFIG_NOSYSTEM=1 \
-            GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH}" \
-            git -C "$SRC_DIR" fetch --depth=1 -q origin "$INPUT_SOURCE_REF"
-          unset GIT_AUTH
-          git -C "$SRC_DIR" checkout --detach -q FETCH_HEAD
           if [ -n "${SOURCE_SUBMODULE_TOKEN:-}" ]; then
             SUB_AUTH="$(printf 'x-access-token:%s' "$SOURCE_SUBMODULE_TOKEN" | base64 | tr -d '\n')"
             echo "::add-mask::${SUB_AUTH}"
@@ -343,12 +371,48 @@ jobs:
               --version "$INPUT_VERSION" \
               --output "$OUT_DIR" \
               --work "$PKG_WORK"
-
-          node ci/publish-agent-repo.mjs stage-candidate \
-            --dir "$OUT_DIR" \
-            --version "$INPUT_VERSION" \
-            --platform "$MATRIX_PLATFORM" \
-            --run-id "$GITHUB_RUN_ID"
+      - name: Stage Linux agent candidate packages
+        env:
+          INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
+          INPUT_VERSION: ${{ needs.resolve.outputs.version }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_OCI_IMAGE || '' }}
+          RELEASE_LIB_OCI_TAG: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && vars.RELEASE_LIB_OCI_TAG || '' }}
+          RELEASE_LIB_OCI_USERNAME: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_OCI_USERNAME || '' }}
+          RELEASE_LIB_OCI_TOKEN: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_OCI_TOKEN || '' }}
+          RELEASE_LIB_BIN_SHA256: ${{ matrix.arch == 'amd64' && vars.RELEASE_LIB_BIN_SHA256 || vars.RELEASE_LIB_BIN_SHA256_ARM64 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ (matrix.arch == 'amd64' || vars.RELEASE_LIB_BIN_SHA256_ARM64 != '') && secrets.RELEASE_LIB_BIN_TOKEN || '' }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          AGENT_STORAGE_CONFIG: ${{ secrets.OMNI_AGENT_STORAGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ ",${INPUT_ARCHITECTURES}," != *",${MATRIX_ARCH},"* ]]; then
+            echo "Skipping ${MATRIX_ARCH} (not in ${INPUT_ARCHITECTURES})"
+            exit 0
+          fi
+          WORK_ROOT="$(realpath -e "${RUNNER_TEMP}/leap-agent-build")"
+          SRC_DIR="$(realpath -e "$WORK_ROOT/source")"
+          export AGENT_REPO_CANDIDATE_DIR="$(realpath -e "$WORK_ROOT/out")"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${SRC_DIR}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${SRC_DIR}" \
+            --target agent-repo-stage-candidate \
+            --strip-assets false
+      - name: Clean Linux agent build workspace
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/leap-agent-build"
 
   publish_linux_repo:
     name: Sign and Publish Multi-Arch APT/RPM Repository to R2
@@ -361,7 +425,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Checkout publisher scripts
+      - name: Checkout bootstrap scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -370,8 +434,65 @@ jobs:
         with:
           node-version: '24.21.0'
           package-manager-cache: false
+      - name: Checkout private agent-repo publisher
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          AGENT_REPO_SRC="${RUNNER_TEMP}/agent-repo-src"
+          rm -rf "${AGENT_REPO_SRC}"
+          mkdir -p "${AGENT_REPO_SRC}"
+          chmod 700 "${AGENT_REPO_SRC}"
+          bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
+            --repo "${SOURCE_REPO}" \
+            --ref "${SOURCE_SHA}" \
+            --expected-sha "${SOURCE_SHA}" \
+            --dest "${AGENT_REPO_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}" \
+            --sparse-path scripts >/dev/null
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
       - name: Verify publisher contracts
-        run: node --test ci/test_publish_agent_repo.mjs
+        env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
+          LEAPTERM_RELEASE_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          AGENT_REPO_SRC="${RUNNER_TEMP}/agent-repo-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${AGENT_REPO_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${AGENT_REPO_SRC}" \
+            --target agent-repo-contracts \
+            --strip-assets false
       - name: Install repository metadata and signing tools
         run: |
           set -euo pipefail
@@ -382,6 +503,19 @@ jobs:
           INPUT_VERSION: ${{ needs.resolve.outputs.version }}
           INPUT_ARCHITECTURES: ${{ needs.resolve.outputs.architectures }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
@@ -394,7 +528,12 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          node ci/publish-agent-repo.mjs publish-repo \
-            --version "$INPUT_VERSION" \
-            --arches "$INPUT_ARCHITECTURES" \
-            --run-id "$GITHUB_RUN_ID"
+          AGENT_REPO_SRC="${RUNNER_TEMP}/agent-repo-src"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${AGENT_REPO_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${AGENT_REPO_SRC}" \
+            --target agent-repo-publish \
+            --strip-assets false
+      - name: Clean private agent-repo publisher checkout
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/agent-repo-src"

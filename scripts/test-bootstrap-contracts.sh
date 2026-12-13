@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batches 1–4).
+# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batches 1–5).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -82,6 +82,7 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
         tree_root / ".github" / "workflows" / "nightly-qa-longevity.yml",
         tree_root / ".github" / "workflows" / "nightly-testflight.yml",
         tree_root / ".github" / "workflows" / "promote-release.yml",
+        tree_root / ".github" / "workflows" / "publish-agent-repo.yml",
         tree_root / ".github" / "workflows" / "build-release-cli.yml",
     ]
     targets = [
@@ -232,9 +233,12 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
         "ci/dispatch-common.mjs",
         "ci/promote-release.mjs",
         "ci/test_promote_release.mjs",
+        "ci/publish-agent-repo.mjs",
+        "ci/agent-repo-backends.mjs",
+        "ci/test_publish_agent_repo.mjs",
     ):
         if (tree_root / retired).exists():
-            errs.append(f"Retired Batch 1-4 script must not remain in public repo: {retired}")
+            errs.append(f"Retired Batch 1-5 script must not remain in public repo: {retired}")
 
     tf_yml = (tree_root / ".github" / "workflows" / "nightly-testflight.yml").read_text(encoding="utf-8")
     tf_cron = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", tf_yml)
@@ -284,8 +288,34 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
     for forbidden_pr in ("ci/promote-release.mjs", "ci/test_promote_release.mjs"):
         if forbidden_pr in pr_yml:
             errs.append(f"promote-release.yml must not reference retired script: {forbidden_pr}")
-    if not (tree_root / "ci" / "test_publish_agent_repo.mjs").exists():
-        errs.append("Expected extracted public test ci/test_publish_agent_repo.mjs")
+
+    # Batch 5 publish-agent-repo.yml parity, OCI bootstrap (with arm64 SHA guard), and isolation checks
+    par_yml = (tree_root / ".github" / "workflows" / "publish-agent-repo.yml").read_text(encoding="utf-8")
+    par_calls = re.findall(r"bash scripts/bootstrap-release\.sh -- checkout \\\n\s+--allow-submodules true\b", par_yml)
+    if len(par_calls) != 3:
+        errs.append(f"publish-agent-repo.yml expected 3 '--allow-submodules true' checkout calls, found {len(par_calls)}")
+    for k in oci_env_keys:
+        if par_yml.count(f"{k}:") < 5:
+            errs.append(f"publish-agent-repo.yml missing {k} env forwarding across all 5 bootstrap steps")
+    for needle in (
+        "environment: downloads",
+        "environment: package-signing",
+        "scripts/bootstrap-release.sh -- checkout",
+        "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+        "--expected-sha \"${INPUT_SOURCE_REF}\"",
+        "--expected-sha \"${SOURCE_SHA}\"",
+        "vars.RELEASE_LIB_BIN_SHA256_ARM64",
+        "--target agent-repo-stage-candidate",
+        "--target agent-repo-contracts",
+        "--target agent-repo-publish",
+        "resolve-agent-version --expected \"$INPUT_VERSION\"",
+        "bash \"$DISPATCH_BIN\" prepare-agent-build --freerdp-prefix \"$FREERDP_PREFIX\"",
+    ):
+        if needle not in par_yml:
+            errs.append(f"publish-agent-repo.yml missing expected parity directive: {needle}")
+    for forbidden_par in ("ci/publish-agent-repo.mjs", "ci/agent-repo-backends.mjs", "ci/test_publish_agent_repo.mjs"):
+        if forbidden_par in par_yml:
+            errs.append(f"publish-agent-repo.yml must not reference retired script: {forbidden_par}")
     return errs
 
 
@@ -366,6 +396,10 @@ mutations = [
     ("nightly-qa-longevity.yml", "dispatch timeout-minutes lowered below 25", lambda s: s.replace("timeout-minutes: 25", "timeout-minutes: 20")),
     ("promote-release.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "", 1)),
     ("promote-release.yml", "private release script path leaked", lambda s: s + "\n# scripts" + "/release/secret.mjs\n"),
+    ("publish-agent-repo.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "", 1)),
+    ("publish-agent-repo.yml", "arm64 SHA guard removed", lambda s: s.replace("RELEASE_LIB_BIN_SHA256_ARM64", "RELEASE_LIB_BIN_SHA256")),
+    ("publish-agent-repo.yml", "retired publish-agent-repo.mjs referenced", lambda s: s + "\n# ci/publish-agent-repo.mjs\n"),
+    ("publish-agent-repo.yml", "private release script path leaked", lambda s: s + "\n# scripts" + "/release/secret.mjs\n"),
 ]
 for wf_name, desc, mutator in mutations:
     with tempfile.TemporaryDirectory() as tmp:
@@ -386,4 +420,4 @@ for wf_name, desc, mutator in mutations:
 print(f"[bootstrap-contracts] RED workflow mutation self-checks passed ({len(mutations)}/{len(mutations)} rejected).")
 PY
 
-echo "[bootstrap-contracts] All Batches 1-4 bootstrap, v0.1.1 OCI, and public-boundary contracts passed."
+echo "[bootstrap-contracts] All Batches 1-5 bootstrap, v0.1.1 OCI, and public-boundary contracts passed."
