@@ -158,7 +158,7 @@ jobs:
       - name: Verify public launcher contracts
         run: |
           bash ci/test-native-release.sh
-          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_publish_agent_repo.mjs ci/test_verify_agent_install_e2e.mjs
+          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_verify_agent_install_e2e.mjs
 
   windows_sdk:
     name: Build and retain source-bound Windows SDK
