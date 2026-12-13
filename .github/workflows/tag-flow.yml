@@ -2,8 +2,8 @@ name: Tag Flow Release Dispatcher
 
 # SECURITY: `release-source-approval` MUST be a protected GitHub Environment
 # with `main`/tag deployment protection and Required Reviewers so
-# `PRIVATE_RELEASE_TOKEN` is never stored as a repository-level secret and
-# arbitrary tag pushes cannot dispatch release workflows unattended.
+# `PRIVATE_RELEASE_TOKEN` and deploy keys are never stored as repository-level
+# secrets and arbitrary tag pushes cannot dispatch release workflows unattended.
 
 on:
   push:
@@ -36,10 +36,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.21.0'
-          package-manager-cache: false
       - name: Verify tagged commit is on main ancestry
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -52,12 +48,38 @@ jobs:
             echo "Refusing tag dispatch: tagged commit is not on main ancestry (status=${status})." >&2
             exit 1
           fi
-      - name: Dispatch release workflow for target track
-        run: node ci/tag-flow-dispatch.mjs
+      - name: Dispatch release workflow via lite bootstrap
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_RUN_NUMBER: ${{ github.run_number }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          TAG_REPOSITORY: ${{ github.repository }}
+          TAG_RUN_NUMBER: ${{ github.run_number }}
+          TAG_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          umask 077
+          WORK_SRC="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tag-manifest-XXXXXXXXXX")"
+          chmod 700 "$WORK_SRC"
+          trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
+          bash scripts/bootstrap-release.sh -- checkout \
+            --repo "${SOURCE_REPO}" \
+            --ref main \
+            --dest "${WORK_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}"
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
+          bash scripts/bootstrap-release.sh --no-source -- tag dispatch \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --tag "${TAG_NAME}" \
+            --repo "${TAG_REPOSITORY}" \
+            --build-number "${TAG_RUN_NUMBER}" \
+            --actor "${TAG_ACTOR}"
