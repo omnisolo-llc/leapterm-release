@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batches 1–3).
+# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batches 1–4).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -62,6 +62,7 @@ forbidden = [
     ("hardcoded SSH git URL", re.compile(r"(?:git@|ssh://git@)[A-Za-z0-9._-]+[:/](?!example-org/)", re.I)),
     ("local home path", re.compile(r"(?:/home/(?!runner\b|ubuntu\b)|/Users/(?!runner\b))")),
     ("private key literal", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("private release script path", re.compile(r"\bscripts" + r"/release/", re.I)),
 ]
 oci_env_keys = (
     "RELEASE_LIB_OCI_IMAGE",
@@ -80,6 +81,7 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
         tree_root / ".github" / "workflows" / "tag-flow.yml",
         tree_root / ".github" / "workflows" / "nightly-qa-longevity.yml",
         tree_root / ".github" / "workflows" / "nightly-testflight.yml",
+        tree_root / ".github" / "workflows" / "promote-release.yml",
         tree_root / ".github" / "workflows" / "build-release-cli.yml",
     ]
     targets = [
@@ -228,9 +230,11 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
         "ci/nightly-testflight-dispatch.mjs",
         "ci/test_nightly_testflight_dispatch.mjs",
         "ci/dispatch-common.mjs",
+        "ci/promote-release.mjs",
+        "ci/test_promote_release.mjs",
     ):
         if (tree_root / retired).exists():
-            errs.append(f"Retired Batch 1-3 script must not remain in public repo: {retired}")
+            errs.append(f"Retired Batch 1-4 script must not remain in public repo: {retired}")
 
     tf_yml = (tree_root / ".github" / "workflows" / "nightly-testflight.yml").read_text(encoding="utf-8")
     tf_cron = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", tf_yml)
@@ -251,6 +255,37 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
     ):
         if needle not in tf_yml:
             errs.append(f"nightly-testflight.yml missing expected parity directive: {needle}")
+
+    # Batch 4 promote-release.yml parity, OCI bootstrap, and isolation checks
+    pr_yml = (tree_root / ".github" / "workflows" / "promote-release.yml").read_text(encoding="utf-8")
+    pr_calls = re.findall(r"bash scripts/bootstrap-release\.sh -- checkout \\\n\s+--allow-submodules true\b", pr_yml)
+    if len(pr_calls) != 3:
+        errs.append(f"promote-release.yml expected 3 '--allow-submodules true' checkout calls, found {len(pr_calls)}")
+    for k in oci_env_keys:
+        if pr_yml.count(f"{k}:") < 3:
+            errs.append(f"promote-release.yml missing {k} env forwarding on all 3 checkout jobs")
+    for needle in (
+        "environment: package-signing",
+        "environment: app-store",
+        "scripts/bootstrap-release.sh -- checkout",
+        "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+        "--target promote-contracts",
+        "--target promote-resolve-rollout",
+        "--target promote-release",
+        "--target promote-apple",
+        "--target promote-deploy-web-cdn",
+        "--target promote-prune-public-releases",
+        "--target promote-prune-staging-releases",
+        "ci/test_verify_agent_install_e2e.mjs",
+        "ci/verify-agent-install-e2e.mjs",
+    ):
+        if needle not in pr_yml:
+            errs.append(f"promote-release.yml missing expected parity directive: {needle}")
+    for forbidden_pr in ("ci/promote-release.mjs", "ci/test_promote_release.mjs"):
+        if forbidden_pr in pr_yml:
+            errs.append(f"promote-release.yml must not reference retired script: {forbidden_pr}")
+    if not (tree_root / "ci" / "test_publish_agent_repo.mjs").exists():
+        errs.append("Expected extracted public test ci/test_publish_agent_repo.mjs")
     return errs
 
 
@@ -329,6 +364,8 @@ mutations = [
     ("build-release-cli.yml", "private Docker Hub slug leaked", lambda s: s + "\n# omni" + "solo/private\n"),
     ("tag-flow.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "")),
     ("nightly-qa-longevity.yml", "dispatch timeout-minutes lowered below 25", lambda s: s.replace("timeout-minutes: 25", "timeout-minutes: 20")),
+    ("promote-release.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "", 1)),
+    ("promote-release.yml", "private release script path leaked", lambda s: s + "\n# scripts" + "/release/secret.mjs\n"),
 ]
 for wf_name, desc, mutator in mutations:
     with tempfile.TemporaryDirectory() as tmp:

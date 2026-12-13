@@ -371,7 +371,7 @@ jobs:
           node-version: '24.21.0'
           package-manager-cache: false
       - name: Verify publisher contracts
-        run: node --test ci/test_promote_release.mjs
+        run: node --test ci/test_publish_agent_repo.mjs
       - name: Install repository metadata and signing tools
         run: |
           set -euo pipefail

@@ -60,4 +60,4 @@ jobs:
         run: |
           bash scripts/test-bootstrap-contracts.sh
           bash ci/test-native-release.sh
-          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs
+          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_publish_agent_repo.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs

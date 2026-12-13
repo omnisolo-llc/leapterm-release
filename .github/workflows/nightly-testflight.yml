@@ -140,9 +140,7 @@ jobs:
             --ref main \
             --dest "${WORK_SRC}" \
             --sparse-path "${RELEASE_MANIFEST_PATH}" \
-            --sparse-path scripts/release/dispatch-common.mjs \
-            --sparse-path scripts/release/nightly-testflight-gate.mjs \
-            --sparse-path scripts/release/nightly-testflight-dispatch.mjs
+            --sparse-path scripts
           unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
           bash scripts/bootstrap-release.sh --no-source -- pipeline run \
             --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
@@ -382,15 +380,13 @@ jobs:
             --ref main \
             --dest "${WORK_SRC}" \
             --sparse-path "${RELEASE_MANIFEST_PATH}" \
-            --sparse-path scripts/release/dispatch-common.mjs \
-            --sparse-path scripts/release/nightly-testflight-gate.mjs \
-            --sparse-path scripts/release/nightly-testflight-dispatch.mjs \
-            --sparse-path scripts/release/test_nightly_testflight_dispatch.mjs \
-            --sparse-path scripts/release/test_nightly_testflight_gate.mjs
+            --sparse-path scripts
           unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
-          node --test \
-            "${WORK_SRC}/scripts/release/test_nightly_testflight_dispatch.mjs" \
-            "${WORK_SRC}/scripts/release/test_nightly_testflight_gate.mjs"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${WORK_SRC}" \
+            --target nightly-testflight-contracts \
+            --strip-assets false
           bash scripts/bootstrap-release.sh --no-source -- pipeline run \
             --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
             --source-root "${WORK_SRC}" \
