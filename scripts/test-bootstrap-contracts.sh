@@ -17,7 +17,7 @@ RELEASE_LIB_SHA="0123456789abcdef0123456789abcdef01234567" \
 SOURCE_REPO="git@github.com:example-org/app-source.git" \
   bash "$BOOTSTRAP_SH" --dry-run
 
-echo "[bootstrap-contracts] 3/4 Checking fail-closed behavior on missing vars and debug mode"
+echo "[bootstrap-contracts] 3/4 Checking fail-closed behavior on missing vars, debug mode, and prebuilt/rust validation"
 if env -i PATH="$PATH" bash "$BOOTSTRAP_SH" -- manifest validate >/dev/null 2>&1; then
   echo "[bootstrap-contracts] ERROR: Expected bootstrap-release.sh to fail closed when vars are missing." >&2
   exit 1
@@ -26,115 +26,233 @@ if RUNNER_DEBUG=1 bash "$BOOTSTRAP_SH" --dry-run >/dev/null 2>&1; then
   echo "[bootstrap-contracts] ERROR: Expected bootstrap-release.sh to refuse RUNNER_DEBUG=1." >&2
   exit 1
 fi
+if env -i PATH="$PATH" \
+  RELEASE_LIB_REPO="git@github.com:example-org/release-lib.git" \
+  RELEASE_LIB_REF="v0.1.0" \
+  RELEASE_LIB_SHA="0123456789abcdef0123456789abcdef01234567" \
+  RELEASE_LIB_RUST_VERSION="1.95.0;id" \
+  bash "$BOOTSTRAP_SH" --dry-run --no-source >/dev/null 2>&1; then
+  echo "[bootstrap-contracts] ERROR: Expected bootstrap-release.sh to refuse invalid RELEASE_LIB_RUST_VERSION." >&2
+  exit 1
+fi
+if env -i PATH="$PATH" \
+  RELEASE_LIB_BIN_URL="https://example.com/omnisolo-release.tar.gz" \
+  bash "$BOOTSTRAP_SH" --no-source -- --version >/dev/null 2>&1; then
+  echo "[bootstrap-contracts] ERROR: Expected bootstrap-release.sh to refuse RELEASE_LIB_BIN_URL without RELEASE_LIB_BIN_SHA256." >&2
+  exit 1
+fi
 
-echo "[bootstrap-contracts] 4/4 Checking public-repo safety invariants on bootstrap scripts & migrated workflows"
+echo "[bootstrap-contracts] 4/4 Checking public-repo safety invariants, v0.1.1 wiring, and RED mutation contracts"
 python3 -B - "$REPO_ROOT" <<'PY'
-import pathlib, re, sys
+import pathlib, re, shutil, sys, tempfile
 
 root = pathlib.Path(sys.argv[1])
-migrated_workflows = [
-    root / ".github" / "workflows" / "tag-flow.yml",
-    root / ".github" / "workflows" / "nightly-qa-longevity.yml",
-    root / ".github" / "workflows" / "nightly-testflight.yml",
-]
-targets = [
-    root / "scripts" / "bootstrap-release.sh",
-    root / "scripts" / "bootstrap-release.ps1",
-    *migrated_workflows,
-]
 forbidden = [
-    ("private org repository slug", re.compile(r"\b(?:omnisolo-llc/(?!leapterm-release\b|vibe-space\b)[a-z0-9._-]+|glintair/[a-z0-9._-]+)\b", re.I)),
+    ("private org repository slug", re.compile(r"\b(?:omnisolo-llc/(?!leapterm-release\b|vibe-space\b)[a-z0-9._-]+|glintair/[a-z0-9._-]+|omni" + r"solo/[a-z0-9._-]+)\b", re.I)),
     ("hardcoded SSH git URL", re.compile(r"(?:git@|ssh://git@)[A-Za-z0-9._-]+[:/](?!example-org/)", re.I)),
     ("local home path", re.compile(r"(?:/home/(?!runner\b|ubuntu\b)|/Users/(?!runner\b))")),
     ("private key literal", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
 ]
-errors = []
-for fp in targets:
-    txt = fp.read_text(encoding="utf-8")
-    for label, pat in forbidden:
-        if pat.search(txt):
-            errors.append(f"Forbidden {label} in {fp.relative_to(root)}")
+oci_env_keys = (
+    "RELEASE_LIB_OCI_IMAGE",
+    "RELEASE_LIB_OCI_TAG",
+    "RELEASE_LIB_OCI_USERNAME",
+    "RELEASE_LIB_OCI_TOKEN",
+    "RELEASE_LIB_BIN_SHA256",
+    "RELEASE_LIB_BIN_REQUIRED",
+    "RELEASE_LIB_BIN_TOKEN",
+)
 
-for wf in migrated_workflows:
-    yml = wf.read_text(encoding="utf-8")
-    for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", yml, re.MULTILINE):
-        ref = m.group(1).strip("'\"")
-        if not ref.startswith("./") and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
-            errors.append(f"Unpinned action in {wf.name}: {ref}")
 
-    in_run = False
-    run_indent = 0
-    for idx, line in enumerate(yml.splitlines(), 1):
-        stripped = line.lstrip()
-        indent = len(line) - len(stripped)
-        if stripped.startswith("run:"):
-            rest = stripped[4:].strip()
-            if "${{" in rest:
-                errors.append(f"{wf.name}:{idx}: expression interpolated inside run:")
-            in_run = rest in ("|", ">", "|-", ">-")
-            run_indent = indent
+def audit_tree(tree_root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    migrated_workflows = [
+        tree_root / ".github" / "workflows" / "tag-flow.yml",
+        tree_root / ".github" / "workflows" / "nightly-qa-longevity.yml",
+        tree_root / ".github" / "workflows" / "nightly-testflight.yml",
+        tree_root / ".github" / "workflows" / "build-release-cli.yml",
+    ]
+    targets = [
+        tree_root / "scripts" / "bootstrap-release.sh",
+        tree_root / "scripts" / "bootstrap-release.ps1",
+        *migrated_workflows,
+    ]
+    for fp in targets:
+        if not fp.exists():
+            errs.append(f"Missing required contract file: {fp.relative_to(tree_root)}")
             continue
-        if in_run:
-            if stripped and indent <= run_indent:
-                in_run = False
-            elif "${{" in line:
-                errors.append(f"{wf.name}:{idx}: expression interpolated inside run:")
+        txt = fp.read_text(encoding="utf-8")
+        for label, pat in forbidden:
+            if pat.search(txt):
+                errs.append(f"Forbidden {label} in {fp.relative_to(tree_root)}")
 
-# Batch 2 nightly-qa-longevity.yml parity & off-peak schedule checks
-qa_yml = (root / ".github" / "workflows" / "nightly-qa-longevity.yml").read_text(encoding="utf-8")
-cron_m = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", qa_yml)
-if not cron_m:
-    errors.append("Expected 5-field cron expression in nightly-qa-longevity.yml")
-else:
-    minute = int(cron_m.group(1))
-    if not (0 < minute < 60 and minute not in (15, 30)):
-        errors.append(f"Expected off-peak cron minute in nightly-qa-longevity.yml, got {minute}")
-for needle in (
-    "runs-on: ubuntu-24.04",
-    "environment: release-source-approval",
-    "audit-runners --workflows .github/workflows --policy ci/standard-runner-policy.json",
-    "scripts/bootstrap-release.sh -- checkout",
-    "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
-    "--target nightly-qa-dispatch",
-):
-    if needle not in qa_yml:
-        errors.append(f"nightly-qa-longevity.yml missing expected parity directive: {needle}")
-for retired in (
-    "ci/tag-flow-dispatch.mjs",
-    "ci/nightly-qa-dispatch.mjs",
-    "ci/test_nightly_qa_dispatch.mjs",
-    "ci/nightly-testflight-dispatch.mjs",
-    "ci/test_nightly_testflight_dispatch.mjs",
-    "ci/dispatch-common.mjs",
-):
-    if (root / retired).exists():
-        errors.append(f"Retired Batch 1-3 script must not remain in public repo: {retired}")
+    for wf in migrated_workflows:
+        if not wf.exists():
+            continue
+        yml = wf.read_text(encoding="utf-8")
+        if re.search(r"\bpull_request_target\b", yml):
+            errs.append(f"Disallowed pull_request_target in {wf.name}")
+        for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", yml, re.MULTILINE):
+            ref = m.group(1).strip("'\"")
+            if not ref.startswith("./") and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
+                errs.append(f"Unpinned action in {wf.name}: {ref}")
 
-# Batch 3 nightly-testflight.yml parity & off-peak schedule checks
-tf_yml = (root / ".github" / "workflows" / "nightly-testflight.yml").read_text(encoding="utf-8")
-tf_cron = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", tf_yml)
-if not tf_cron:
-    errors.append("Expected 5-field cron expression in nightly-testflight.yml")
-else:
-    minute = int(tf_cron.group(1))
-    if not (0 < minute < 60):
-        errors.append(f"Expected off-hour cron minute in nightly-testflight.yml, got {minute}")
-for needle in (
-    "environment: downloads",
-    "environment: release-source-approval",
-    "REQUIRE_SOURCE_CI_GATE: 'true'",
-    "scripts/bootstrap-release.sh -- checkout",
-    "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
-    "--target nightly-testflight-preflight",
-    "--target nightly-testflight-dispatch",
-):
-    if needle not in tf_yml:
-        errors.append(f"nightly-testflight.yml missing expected parity directive: {needle}")
+        in_run = False
+        run_indent = 0
+        for idx, line in enumerate(yml.splitlines(), 1):
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if stripped.startswith("run:"):
+                rest = stripped[4:].strip()
+                if "${{" in rest:
+                    errs.append(f"{wf.name}:{idx}: expression interpolated inside run:")
+                in_run = rest in ("|", ">", "|-", ">-")
+                run_indent = indent
+                continue
+            if in_run:
+                if stripped and indent <= run_indent:
+                    in_run = False
+                elif "${{" in line:
+                    errs.append(f"{wf.name}:{idx}: expression interpolated inside run:")
 
+    # Submodule + OCI/prebuilt env parity across all 4 migrated bootstrap checkouts
+    checkout_expectations = [
+        ("tag-flow.yml", 1, 25),
+        ("nightly-qa-longevity.yml", 1, 25),
+        ("nightly-testflight.yml", 2, 25),
+    ]
+    for wf_name, expected_calls, min_timeout in checkout_expectations:
+        txt = (tree_root / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        calls = re.findall(r"bash scripts/bootstrap-release\.sh -- checkout \\\n\s+--allow-submodules true\b", txt)
+        if len(calls) != expected_calls:
+            errs.append(f"{wf_name} expected {expected_calls} '--allow-submodules true' checkout calls, found {len(calls)}")
+        for k in oci_env_keys:
+            if txt.count(f"{k}:") < expected_calls:
+                errs.append(f"{wf_name} missing {k} env forwarding on all {expected_calls} bootstrap steps")
+        tm_m = re.search(r"(?ms)^  dispatch_[a-z_]+:.*?\btimeout-minutes:\s*(\d+)", txt)
+        if not tm_m or int(tm_m.group(1)) < min_timeout:
+            errs.append(f"{wf_name} dispatch job timeout-minutes must be >= {min_timeout}")
+
+    # build-release-cli.yml strict zero-storage, workflow_dispatch-only, CRLF, scrub + is_private gate contracts
+    bcli_path = tree_root / ".github" / "workflows" / "build-release-cli.yml"
+    if bcli_path.exists():
+        bcli = bcli_path.read_text(encoding="utf-8")
+        if re.search(r"\bpull_request\b", bcli) or re.search(r"^\s*(?:push|schedule)\s*:", bcli, re.MULTILINE):
+            errs.append("build-release-cli.yml must remain workflow_dispatch-only (no pull_request, push, or schedule)")
+        if "actions/cache" in bcli or "actions/upload-artifact" in bcli or "actions/download-artifact" in bcli:
+            errs.append("build-release-cli.yml must never use actions/cache or artifact actions")
+        for req in (
+            "RUNNER_DEBUG",
+            "ACTIONS_STEP_DEBUG",
+            "ACTIONS_RUNNER_DEBUG",
+            "set +x",
+            "core.autocrlf false",
+            "core.symlinks false",
+            "tr -d '\\r' < \"$SRC_DIR/Cargo.lock\"",
+            "IdentityAgent=none",
+            "SSH_AUTH_SOCK SSH_AGENT_PID",
+            "if: always()",
+            "omnisolo-cli-stage-",
+            "cli-bld-",
+            "v2/repositories/${image}/",
+            "is_private !== true",
+            "release-source-approval",
+            "github.repository == 'omnisolo-llc/leapterm-release'",
+            "rustup run 1.95.0 cargo build --locked --release --bin omnisolo-release",
+            "OCI_LAYER_SHA256",
+        ):
+            if req not in bcli:
+                errs.append(f"build-release-cli.yml missing required guard: {req}")
+        if bcli.find("is_private !== true") > bcli.find("uploadBlob"):
+            errs.append("build-release-cli.yml must enforce is_private gate strictly before uploadBlob")
+
+    qa_yml = (tree_root / ".github" / "workflows" / "nightly-qa-longevity.yml").read_text(encoding="utf-8")
+    cron_m = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", qa_yml)
+    if not cron_m:
+        errs.append("Expected 5-field cron expression in nightly-qa-longevity.yml")
+    else:
+        minute = int(cron_m.group(1))
+        if not (0 < minute < 60 and minute not in (15, 30)):
+            errs.append(f"Expected off-peak cron minute in nightly-qa-longevity.yml, got {minute}")
+    for needle in (
+        "runs-on: ubuntu-24.04",
+        "environment: release-source-approval",
+        "audit-runners --workflows .github/workflows --policy ci/standard-runner-policy.json",
+        "scripts/bootstrap-release.sh -- checkout",
+        "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+        "--target nightly-qa-dispatch",
+    ):
+        if needle not in qa_yml:
+            errs.append(f"nightly-qa-longevity.yml missing expected parity directive: {needle}")
+    for retired in (
+        "ci/tag-flow-dispatch.mjs",
+        "ci/nightly-qa-dispatch.mjs",
+        "ci/test_nightly_qa_dispatch.mjs",
+        "ci/nightly-testflight-dispatch.mjs",
+        "ci/test_nightly_testflight_dispatch.mjs",
+        "ci/dispatch-common.mjs",
+    ):
+        if (tree_root / retired).exists():
+            errs.append(f"Retired Batch 1-3 script must not remain in public repo: {retired}")
+
+    tf_yml = (tree_root / ".github" / "workflows" / "nightly-testflight.yml").read_text(encoding="utf-8")
+    tf_cron = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", tf_yml)
+    if not tf_cron:
+        errs.append("Expected 5-field cron expression in nightly-testflight.yml")
+    else:
+        minute = int(tf_cron.group(1))
+        if not (0 < minute < 60):
+            errs.append(f"Expected off-hour cron minute in nightly-testflight.yml, got {minute}")
+    for needle in (
+        "environment: downloads",
+        "environment: release-source-approval",
+        "REQUIRE_SOURCE_CI_GATE: 'true'",
+        "scripts/bootstrap-release.sh -- checkout",
+        "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+        "--target nightly-testflight-preflight",
+        "--target nightly-testflight-dispatch",
+    ):
+        if needle not in tf_yml:
+            errs.append(f"nightly-testflight.yml missing expected parity directive: {needle}")
+    return errs
+
+
+errors = audit_tree(root)
 if errors:
     for e in errors:
         print(f"[bootstrap-contracts] ERROR: {e}", file=sys.stderr)
     sys.exit(1)
+
+# RED-before-GREEN self-checks against temporary mutated workflow copies
+mutations = [
+    ("build-release-cli.yml", "actions/cache added", lambda s: s + "\n      - uses: actions/cache@0000000000000000000000000000000000000000\n"),
+    ("build-release-cli.yml", "actions/upload-artifact added", lambda s: s + "\n      - uses: actions/upload-artifact@0000000000000000000000000000000000000000\n"),
+    ("build-release-cli.yml", "pull_request_target added", lambda s: s.replace("workflow_dispatch:", "pull_request_target:\n  workflow_dispatch:", 1)),
+    ("build-release-cli.yml", "pull_request added", lambda s: s.replace("workflow_dispatch:", "pull_request:\n  workflow_dispatch:", 1)),
+    ("build-release-cli.yml", "is_private gate removed", lambda s: s.replace("is_private !== true", "true === false")),
+    ("build-release-cli.yml", "Cargo.lock CRLF strip removed", lambda s: s.replace("tr -d '\\r' < \"$SRC_DIR/Cargo.lock\" | grep -E '^source = '", "grep -E '^source = ' \"$SRC_DIR/Cargo.lock\"")),
+    ("build-release-cli.yml", "always() scrub step removed", lambda s: s.replace("if: always()", "if: success()")),
+    ("build-release-cli.yml", "private Docker Hub slug leaked", lambda s: s + "\n# omni" + "solo/private\n"),
+    ("tag-flow.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "")),
+    ("nightly-qa-longevity.yml", "dispatch timeout-minutes lowered below 25", lambda s: s.replace("timeout-minutes: 25", "timeout-minutes: 20")),
+]
+for wf_name, desc, mutator in mutations:
+    with tempfile.TemporaryDirectory() as tmp:
+        troot = pathlib.Path(tmp)
+        (troot / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (troot / "scripts").mkdir(parents=True, exist_ok=True)
+        for sf in ("bootstrap-release.sh", "bootstrap-release.ps1"):
+            shutil.copy2(root / "scripts" / sf, troot / "scripts" / sf)
+        for wf in (root / ".github" / "workflows").glob("*.yml"):
+            shutil.copy2(wf, troot / ".github" / "workflows" / wf.name)
+        target = troot / ".github" / "workflows" / wf_name
+        target.write_text(mutator(target.read_text(encoding="utf-8")), encoding="utf-8")
+        mut_errs = audit_tree(troot)
+        if not mut_errs:
+            print(f"[bootstrap-contracts] ERROR: RED mutation '{desc}' in {wf_name} was not rejected!", file=sys.stderr)
+            sys.exit(1)
+
+print("[bootstrap-contracts] RED workflow mutation self-checks passed (10/10 rejected).")
 PY
 
-echo "[bootstrap-contracts] All Batches 1-3 bootstrap & public-boundary contracts passed."
+echo "[bootstrap-contracts] All Batches 1-4 bootstrap, v0.1.1 OCI, and public-boundary contracts passed."

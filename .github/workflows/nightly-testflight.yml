@@ -112,6 +112,13 @@ jobs:
           RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
           RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
           RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
@@ -128,6 +135,7 @@ jobs:
           chmod 700 "$WORK_SRC"
           trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
           bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
             --repo "${SOURCE_REPO}" \
             --ref main \
             --dest "${WORK_SRC}" \
@@ -309,7 +317,7 @@ jobs:
     permissions:
       contents: read
       actions: write
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout builder repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -329,6 +337,13 @@ jobs:
           RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
           RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
           RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_TAG: ${{ vars.RELEASE_LIB_OCI_TAG }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
+          RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
+          RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
@@ -362,6 +377,7 @@ jobs:
           chmod 700 "$WORK_SRC"
           trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
           bash scripts/bootstrap-release.sh -- checkout \
+            --allow-submodules true \
             --repo "${SOURCE_REPO}" \
             --ref main \
             --dest "${WORK_SRC}" \
