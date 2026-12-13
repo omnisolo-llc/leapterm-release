@@ -58,5 +58,6 @@ jobs:
       - name: Test launcher and encryption contracts without credentials
         shell: bash
         run: |
+          bash scripts/test-bootstrap-contracts.sh
           bash ci/test-native-release.sh
           node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs ci/test_nightly_testflight_dispatch.mjs

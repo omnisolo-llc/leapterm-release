@@ -138,7 +138,9 @@ test('tag-flow enforces environment protection, bot-actor blocking, main ancestr
   const workflowPath = path.resolve(import.meta.dirname, '..', '.github', 'workflows', 'tag-flow.yml');
   const yml = fs.readFileSync(workflowPath, 'utf8');
   assert.match(yml, /environment:\s*release-source-approval/);
-  assert.match(yml, /package-manager-cache:\s*false/);
+  assert.match(yml, /scripts\/bootstrap-release\.sh/);
+  assert.match(yml, /RELEASE_LIB_SHA/);
+  assert.match(yml, /tag dispatch/);
   assert.match(yml, /github\.actor != 'github-actions\[bot\]'/);
   assert.match(yml, /compare\/main\.\.\.\$\{GITHUB_SHA\}/);
 
