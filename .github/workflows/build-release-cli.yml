@@ -397,7 +397,7 @@ jobs:
             }
             if (!user || !token || /[\r\n\0]/.test(user) || /[\r\n\0]/.test(token)) fail('missing_oci_creds');
             if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(tag) || tag.includes('..')) fail('invalid_tag');
-            if (!/^[a-z0-9-]+$/.test(osArch)) fail('invalid_platform');
+            if (!/^[a-z0-9_-]+$/.test(osArch) || !['linux-x86_64', 'linux-aarch64', 'darwin-arm64', 'windows-x86_64'].includes(osArch)) fail('invalid_platform');
             if (!['omnisolo-release', 'omnisolo-release.exe'].includes(binName)) fail('invalid_bin_name');
 
             const epoch = Number(fs.readFileSync(path.join(stageDir, 'epoch'), 'utf8').trim());
@@ -525,18 +525,20 @@ jobs:
             [ -d "$d" ] || return 0
             while IFS= read -r -d '' f; do
               [ -f "$f" ] && [ ! -L "$f" ] || continue
-              local sz
+              local sz blocks
               sz="$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]' || printf '0')"
               if [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null; then
-                dd if=/dev/zero of="$f" bs=1 count="$sz" conv=notrunc >/dev/null 2>&1 || true
+                blocks=$(( (sz + 65535) / 65536 ))
+                dd if=/dev/zero of="$f" bs=65536 count="$blocks" conv=notrunc >/dev/null 2>&1 || true
               fi
               rm -f "$f" >/dev/null 2>&1 || true
             done < <(find "$d" -type f -print0 2>/dev/null)
             rm -rf "$d" >/dev/null 2>&1 || true
           }
           scrub_dir_files "${TEMP_ROOT%/}/omnisolo-cli-stage-${MATRIX_PLATFORM}"
+          shopt -s nullglob
           for d in "${TEMP_ROOT%/}"/cli-bld-*; do
-            [ -e "$d" ] && scrub_dir_files "$d"
+            if [ -e "$d" ]; then scrub_dir_files "$d"; fi
           done
 
   publish-index:
@@ -675,7 +677,7 @@ jobs:
               const rawBytes = Buffer.from(await mRes.arrayBuffer());
               const digest = 'sha256:' + crypto.createHash('sha256').update(rawBytes).digest('hex');
               const hdrDigest = mRes.headers.get('docker-content-digest');
-              if (hdrDigest && hdrDigest !== digest) fail('manifest_digest_mismatch');
+              if (hdrDigest && hdrDigest.trim().toLowerCase() !== digest) fail('manifest_digest_mismatch');
 
               const manifest = JSON.parse(rawBytes.toString('utf8'));
               if (!Array.isArray(manifest.layers) || manifest.layers.length !== 1) fail('manifest_layer_count');
