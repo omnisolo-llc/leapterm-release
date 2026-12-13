@@ -43,8 +43,18 @@ if env -i PATH="$PATH" \
 fi
 
 echo "[bootstrap-contracts] 4/4 Checking public-repo safety invariants, v0.1.1 wiring, and RED mutation contracts"
+# Resolve the active Git Bash / POSIX bash binary explicitly so Windows CreateProcessW
+# does not intercept bare "bash" with C:\Windows\System32\bash.exe (WSL stub).
+BASH_BIN="${BASH:-bash}"
+if command -v cygpath >/dev/null 2>&1; then
+  if [[ "$BASH_BIN" != *.exe && "$BASH_BIN" != *.EXE && -f "${BASH_BIN}.exe" ]]; then
+    BASH_BIN="${BASH_BIN}.exe"
+  fi
+  BASH_BIN="$(cygpath -w "$BASH_BIN")"
+fi
+export BASH_BIN
 python3 -B - "$REPO_ROOT" <<'PY'
-import pathlib, re, shutil, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile, textwrap
 
 root = pathlib.Path(sys.argv[1])
 forbidden = [
@@ -152,6 +162,8 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
             "IdentityAgent=none",
             "SSH_AUTH_SOCK SSH_AGENT_PID",
             "if: always()",
+            "shopt -s nullglob",
+            "bs=65536",
             "omnisolo-cli-stage-",
             "cli-bld-",
             "v2/repositories/${image}/",
@@ -165,6 +177,31 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
                 errs.append(f"build-release-cli.yml missing required guard: {req}")
         if bcli.find("is_private !== true") > bcli.find("uploadBlob"):
             errs.append("build-release-cli.yml must enforce is_private gate strictly before uploadBlob")
+        if '[ -e "$d" ] && scrub_dir_files' in bcli:
+            errs.append("build-release-cli.yml scrub loop must not use short-circuit && under set -e")
+
+        platforms = re.findall(r"^\s*-\s+platform:\s*(\S+)", bcli, re.MULTILINE)
+        if sorted(platforms) != ["darwin-arm64", "linux-aarch64", "linux-x86_64", "windows-x86_64"]:
+            errs.append(f"build-release-cli.yml unexpected matrix platforms: {platforms}")
+        plat_cond_m = re.search(r"if\s*\(([^\n;]+)\)\s*fail\('invalid_platform'\)", bcli)
+        if not plat_cond_m:
+            errs.append("build-release-cli.yml missing invalid_platform guard")
+        else:
+            cond_js = plat_cond_m.group(1)
+            probe = (
+                "const platforms = "
+                + repr(platforms)
+                + ";\nconst bad = ['../bad', 'Linux-x86_64', 'a b', ''];\n"
+                + "for (const osArch of platforms) { if ("
+                + cond_js
+                + ") process.exit(2); }\n"
+                + "for (const osArch of bad) { if (!("
+                + cond_js
+                + ")) process.exit(3); }\n"
+            )
+            res = subprocess.run(["node", "--input-type=module", "-e", probe], capture_output=True, text=True)
+            if res.returncode != 0:
+                errs.append(f"build-release-cli.yml invalid_platform predicate rejected matrix or accepted bad input (rc={res.returncode})")
 
     qa_yml = (tree_root / ".github" / "workflows" / "nightly-qa-longevity.yml").read_text(encoding="utf-8")
     cron_m = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", qa_yml)
@@ -223,6 +260,61 @@ if errors:
         print(f"[bootstrap-contracts] ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 
+# Live runtime checks on embedded build-release-cli.yml Node scripts & scrub step
+bcli_txt = (root / ".github" / "workflows" / "build-release-cli.yml").read_text(encoding="utf-8")
+node_blocks = re.findall(r"node --input-type=module <<'NODE'\n(.*?)\n\s*NODE", bcli_txt, re.DOTALL)
+if len(node_blocks) != 2:
+    print(f"[bootstrap-contracts] ERROR: Expected 2 embedded Node scripts in build-release-cli.yml, found {len(node_blocks)}", file=sys.stderr)
+    sys.exit(1)
+with tempfile.TemporaryDirectory() as tmp:
+    for idx, raw_js in enumerate(node_blocks):
+        js_file = pathlib.Path(tmp) / f"embedded_{idx}.mjs"
+        js_file.write_text(textwrap.dedent(raw_js), encoding="utf-8")
+        chk = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+        if chk.returncode != 0:
+            print(f"[bootstrap-contracts] ERROR: Embedded JS block {idx} failed node --check: {chk.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+scrub_m = re.search(r"- name: Scrub temporary build and stage files\n.*?run: \|\n(.*?)(?=\n  [a-z_-]+:|\Z)", bcli_txt, re.DOTALL)
+if not scrub_m:
+    print("[bootstrap-contracts] ERROR: Could not extract scrub step script from build-release-cli.yml", file=sys.stderr)
+    sys.exit(1)
+scrub_script = textwrap.dedent(scrub_m.group(1))
+bash_bin = os.environ.get("BASH_BIN") or shutil.which("bash") or "bash"
+with tempfile.TemporaryDirectory() as tmp:
+    empty_tmp = pathlib.Path(tmp) / "empty"
+    empty_tmp.mkdir()
+    r_empty = subprocess.run(
+        [bash_bin, "-c", scrub_script],
+        env={**os.environ, "RUNNER_TEMP": str(empty_tmp), "MATRIX_PLATFORM": "linux-x86_64"},
+        capture_output=True,
+        text=True,
+    )
+    if r_empty.returncode != 0:
+        print(
+            f"[bootstrap-contracts] ERROR: Scrub step failed on empty RUNNER_TEMP (rc={r_empty.returncode}, bash={bash_bin!r}): stderr={r_empty.stderr!r} stdout={r_empty.stdout!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    pop_tmp = pathlib.Path(tmp) / "pop"
+    (pop_tmp / "cli-bld-test123").mkdir(parents=True)
+    (pop_tmp / "cli-bld-test123" / "secret.bin").write_bytes(b"secret-material" * 64)
+    (pop_tmp / "omnisolo-cli-stage-linux-x86_64").mkdir(parents=True)
+    (pop_tmp / "omnisolo-cli-stage-linux-x86_64" / "omnisolo-release").write_bytes(b"binary-bytes")
+    r_pop = subprocess.run(
+        [bash_bin, "-c", scrub_script],
+        env={**os.environ, "RUNNER_TEMP": str(pop_tmp), "MATRIX_PLATFORM": "linux-x86_64"},
+        capture_output=True,
+        text=True,
+    )
+    if r_pop.returncode != 0 or list(pop_tmp.iterdir()):
+        print(
+            f"[bootstrap-contracts] ERROR: Scrub step failed to clean temp dirs (rc={r_pop.returncode}, bash={bash_bin!r}, left={list(pop_tmp.iterdir())}, stderr={r_pop.stderr!r}, stdout={r_pop.stdout!r})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 # RED-before-GREEN self-checks against temporary mutated workflow copies
 mutations = [
     ("build-release-cli.yml", "actions/cache added", lambda s: s + "\n      - uses: actions/cache@0000000000000000000000000000000000000000\n"),
@@ -232,6 +324,8 @@ mutations = [
     ("build-release-cli.yml", "is_private gate removed", lambda s: s.replace("is_private !== true", "true === false")),
     ("build-release-cli.yml", "Cargo.lock CRLF strip removed", lambda s: s.replace("tr -d '\\r' < \"$SRC_DIR/Cargo.lock\" | grep -E '^source = '", "grep -E '^source = ' \"$SRC_DIR/Cargo.lock\"")),
     ("build-release-cli.yml", "always() scrub step removed", lambda s: s.replace("if: always()", "if: success()")),
+    ("build-release-cli.yml", "osArch missing underscore support", lambda s: re.sub(r"if\s*\([^\n;]+\)\s*fail\('invalid_platform'\)", "if (!/^[a-z0-9-]+$/.test(osArch)) fail('invalid_platform')", s)),
+    ("build-release-cli.yml", "scrub loop nullglob removed", lambda s: s.replace("shopt -s nullglob\n", "")),
     ("build-release-cli.yml", "private Docker Hub slug leaked", lambda s: s + "\n# omni" + "solo/private\n"),
     ("tag-flow.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "")),
     ("nightly-qa-longevity.yml", "dispatch timeout-minutes lowered below 25", lambda s: s.replace("timeout-minutes: 25", "timeout-minutes: 20")),
@@ -252,7 +346,7 @@ for wf_name, desc, mutator in mutations:
             print(f"[bootstrap-contracts] ERROR: RED mutation '{desc}' in {wf_name} was not rejected!", file=sys.stderr)
             sys.exit(1)
 
-print("[bootstrap-contracts] RED workflow mutation self-checks passed (10/10 rejected).")
+print(f"[bootstrap-contracts] RED workflow mutation self-checks passed ({len(mutations)}/{len(mutations)} rejected).")
 PY
 
 echo "[bootstrap-contracts] All Batches 1-4 bootstrap, v0.1.1 OCI, and public-boundary contracts passed."
