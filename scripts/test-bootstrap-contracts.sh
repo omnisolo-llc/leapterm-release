@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batch 1).
+# Zero-mock lite-bootstrap and public-boundary contract checks (staged Batch 1 + Batch 2).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,15 +27,19 @@ if RUNNER_DEBUG=1 bash "$BOOTSTRAP_SH" --dry-run >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "[bootstrap-contracts] 4/4 Checking public-repo safety invariants on bootstrap scripts & Batch 1 tag-flow.yml"
+echo "[bootstrap-contracts] 4/4 Checking public-repo safety invariants on bootstrap scripts & migrated workflows"
 python3 -B - "$REPO_ROOT" <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
+migrated_workflows = [
+    root / ".github" / "workflows" / "tag-flow.yml",
+    root / ".github" / "workflows" / "nightly-qa-longevity.yml",
+]
 targets = [
     root / "scripts" / "bootstrap-release.sh",
     root / "scripts" / "bootstrap-release.ps1",
-    root / ".github" / "workflows" / "tag-flow.yml",
+    *migrated_workflows,
 ]
 forbidden = [
     ("private org repository slug", re.compile(r"\b(?:omnisolo-llc/(?!leapterm-release\b|vibe-space\b)[a-z0-9._-]+|glintair/[a-z0-9._-]+)\b", re.I)),
@@ -50,30 +54,53 @@ for fp in targets:
         if pat.search(txt):
             errors.append(f"Forbidden {label} in {fp.relative_to(root)}")
 
-tag_yml = (root / ".github" / "workflows" / "tag-flow.yml").read_text(encoding="utf-8")
-for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", tag_yml, re.MULTILINE):
-    ref = m.group(1).strip("'\"")
-    if not ref.startswith("./") and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
-        errors.append(f"Unpinned action in tag-flow.yml: {ref}")
+for wf in migrated_workflows:
+    yml = wf.read_text(encoding="utf-8")
+    for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", yml, re.MULTILINE):
+        ref = m.group(1).strip("'\"")
+        if not ref.startswith("./") and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
+            errors.append(f"Unpinned action in {wf.name}: {ref}")
 
-# Ensure zero `${{` interpolation inside run: blocks of tag-flow.yml.
-in_run = False
-run_indent = 0
-for idx, line in enumerate(tag_yml.splitlines(), 1):
-    stripped = line.lstrip()
-    indent = len(line) - len(stripped)
-    if stripped.startswith("run:"):
-        rest = stripped[4:].strip()
-        if "${{" in rest:
-            errors.append(f"tag-flow.yml:{idx}: expression interpolated inside run:")
-        in_run = rest in ("|", ">", "|-", ">-")
-        run_indent = indent
-        continue
-    if in_run:
-        if stripped and indent <= run_indent:
-            in_run = False
-        elif "${{" in line:
-            errors.append(f"tag-flow.yml:{idx}: expression interpolated inside run:")
+    in_run = False
+    run_indent = 0
+    for idx, line in enumerate(yml.splitlines(), 1):
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if stripped.startswith("run:"):
+            rest = stripped[4:].strip()
+            if "${{" in rest:
+                errors.append(f"{wf.name}:{idx}: expression interpolated inside run:")
+            in_run = rest in ("|", ">", "|-", ">-")
+            run_indent = indent
+            continue
+        if in_run:
+            if stripped and indent <= run_indent:
+                in_run = False
+            elif "${{" in line:
+                errors.append(f"{wf.name}:{idx}: expression interpolated inside run:")
+
+# Batch 2 nightly-qa-longevity.yml parity & off-peak schedule checks
+qa_yml = (root / ".github" / "workflows" / "nightly-qa-longevity.yml").read_text(encoding="utf-8")
+cron_m = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", qa_yml)
+if not cron_m:
+    errors.append("Expected 5-field cron expression in nightly-qa-longevity.yml")
+else:
+    minute = int(cron_m.group(1))
+    if not (0 < minute < 60 and minute not in (15, 30)):
+        errors.append(f"Expected off-peak cron minute in nightly-qa-longevity.yml, got {minute}")
+for needle in (
+    "runs-on: ubuntu-24.04",
+    "environment: release-source-approval",
+    "audit-runners --workflows .github/workflows --policy ci/standard-runner-policy.json",
+    "scripts/bootstrap-release.sh -- checkout",
+    "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+    "--target nightly-qa-dispatch",
+):
+    if needle not in qa_yml:
+        errors.append(f"nightly-qa-longevity.yml missing expected parity directive: {needle}")
+for retired in ("ci/tag-flow-dispatch.mjs", "ci/nightly-qa-dispatch.mjs", "ci/test_nightly_qa_dispatch.mjs"):
+    if (root / retired).exists():
+        errors.append(f"Retired Batch 1/2 script must not remain in public repo: {retired}")
 
 if errors:
     for e in errors:
@@ -81,4 +108,4 @@ if errors:
     sys.exit(1)
 PY
 
-echo "[bootstrap-contracts] All Batch 1 bootstrap & public-boundary contracts passed."
+echo "[bootstrap-contracts] All Batch 1 + Batch 2 bootstrap & public-boundary contracts passed."
