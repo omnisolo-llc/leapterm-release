@@ -88,8 +88,9 @@ jobs:
           CARGO_TARGET_DIR: ${{ format('{0}/native-release-target', runner.temp) }}
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy --no-self-update
+          bash scripts/test-bootstrap-contracts.sh
           bash ci/test-native-release.sh
-          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs ci/test_nightly_testflight_dispatch.mjs ci/test_nightly_qa_dispatch.mjs
+          node --test ci/test_sealed_diagnostics.cjs ci/test_sealed_evaluation.cjs ci/test_promote_release.mjs ci/test_verify_agent_install_e2e.mjs ci/test_tag_flow.mjs ci/test_nightly_testflight_dispatch.mjs
 
   dispatch_nightly_qa:
     name: Dispatch Source CI Matrix & Build-Only Multi-Platform Verification
@@ -113,11 +114,17 @@ jobs:
           node-version: '24.21.0'
           package-manager-cache: false
 
-      - name: Verify nightly QA dispatcher contracts
-        run: node --test ci/test_nightly_qa_dispatch.mjs
-
-      - name: Dispatch source-ci.yml matrix and release.yml build_only verification
+      - name: Dispatch source-ci.yml matrix and release.yml build_only verification via lite bootstrap
         env:
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_REF: ${{ vars.RELEASE_LIB_REF }}
+          RELEASE_LIB_SHA: ${{ vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          RELEASE_MANIFEST_PATH: ${{ vars.RELEASE_MANIFEST_PATH || 'release/release.toml' }}
           GH_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN || github.token }}
           PRIVATE_RELEASE_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
@@ -130,4 +137,24 @@ jobs:
           INPUT_RUN_TEST: ${{ inputs.run_test == false && 'false' || 'true' }}
           INPUT_SOURCE_SHA: ${{ inputs.source_sha || '' }}
           INPUT_CATALOG_SHA256: ${{ inputs.catalog_sha256 || '' }}
-        run: node ci/nightly-qa-dispatch.mjs
+        run: |
+          set -euo pipefail
+          umask 077
+          WORK_SRC="$(mktemp -d "${RUNNER_TEMP:-/tmp}/nightly-qa-XXXXXXXXXX")"
+          chmod 700 "$WORK_SRC"
+          trap 'rm -rf "$WORK_SRC" >/dev/null 2>&1 || true' EXIT
+          bash scripts/bootstrap-release.sh -- checkout \
+            --repo "${SOURCE_REPO}" \
+            --ref main \
+            --dest "${WORK_SRC}" \
+            --sparse-path "${RELEASE_MANIFEST_PATH}" \
+            --sparse-path scripts/release/dispatch-common.mjs \
+            --sparse-path scripts/release/nightly-qa-dispatch.mjs \
+            --sparse-path scripts/release/test_nightly_qa_dispatch.mjs
+          unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
+          node --test "${WORK_SRC}/scripts/release/test_nightly_qa_dispatch.mjs"
+          bash scripts/bootstrap-release.sh --no-source -- pipeline run \
+            --manifest "${WORK_SRC}/${RELEASE_MANIFEST_PATH}" \
+            --source-root "${WORK_SRC}" \
+            --target nightly-qa-dispatch \
+            --strip-assets false
