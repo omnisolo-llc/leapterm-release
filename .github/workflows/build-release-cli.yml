@@ -1,0 +1,726 @@
+name: Build Private Release CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: 'Existing vX.Y.Z tag to build (defaults to vars.RELEASE_LIB_REF)'
+        required: false
+        default: ''
+        type: string
+      release_sha:
+        description: '40-hex commit SHA pinned for release_ref (defaults to vars.RELEASE_LIB_SHA)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-cli-${{ inputs.release_ref || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    name: Enforce standard-runner policy
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Reject debug mode
+        run: |
+          set +x
+          set -euo pipefail
+          if [ "${RUNNER_DEBUG:-0}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-false}" = "true" ] || [ "${ACTIONS_RUNNER_DEBUG:-false}" = "true" ]; then
+            echo "[build-release-cli] Debug logging is not allowed." >&2
+            exit 1
+          fi
+
+      - name: Checkout builder repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit build-release-cli workflow runner and storage policy
+        run: >-
+          bash ci/native-release/run.sh audit-runners
+          --workflows .github/workflows/build-release-cli.yml
+          --policy ci/standard-runner-policy.json
+
+  build-push:
+    name: Build & Push OCI (${{ matrix.platform }})
+    needs: policy
+    if: ${{ !cancelled() && needs.policy.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ${{ matrix.runner }}
+    environment: release-source-approval
+    permissions:
+      contents: read
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            oci_os: linux
+            oci_arch: amd64
+            bin_name: omnisolo-release
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            oci_os: linux
+            oci_arch: arm64
+            bin_name: omnisolo-release
+          - platform: darwin-arm64
+            runner: xcode-27
+            oci_os: darwin
+            oci_arch: arm64
+            bin_name: omnisolo-release
+          - platform: windows-x86_64
+            runner: windows-2025
+            oci_os: windows
+            oci_arch: amd64
+            bin_name: omnisolo-release.exe
+    steps:
+      - name: Reject debug mode
+        run: |
+          set +x
+          set -euo pipefail
+          if [ "${RUNNER_DEBUG:-0}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-false}" = "true" ] || [ "${ACTIONS_RUNNER_DEBUG:-false}" = "true" ]; then
+            echo "[build-release-cli] Debug logging is not allowed." >&2
+            exit 1
+          fi
+
+      - name: Checkout builder repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - name: Build release CLI silently from pinned SHA
+        env:
+          INPUT_RELEASE_REF: ${{ inputs.release_ref || vars.RELEASE_LIB_REF }}
+          INPUT_RELEASE_SHA: ${{ inputs.release_sha || vars.RELEASE_LIB_SHA }}
+          RELEASE_LIB_REPO: ${{ secrets.RELEASE_LIB_REPO || vars.RELEASE_LIB_REPO }}
+          RELEASE_LIB_DEPLOY_KEY: ${{ secrets.RELEASE_LIB_DEPLOY_KEY }}
+          RELEASE_LIB_KNOWN_HOSTS: ${{ secrets.RELEASE_LIB_KNOWN_HOSTS || secrets.SOURCE_KNOWN_HOSTS }}
+          RUNNER_OS: ${{ runner.os }}
+          MATRIX_OS: ${{ matrix.oci_os }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          fail_stage() {
+            echo "[build-release-cli] ERROR: stage=$1" >&2
+            exit 1
+          }
+
+          if [ "${RUNNER_DEBUG:-0}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-false}" = "true" ] || [ "${ACTIONS_RUNNER_DEBUG:-false}" = "true" ]; then
+            fail_stage "debug_disallowed"
+          fi
+
+          ref_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          sha_re='^[0-9a-f]{40}$'
+          ssh_scp_re='^git@[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9._/-]+(\.git)?$'
+          ssh_url_re='^ssh://git@[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]+)?/[A-Za-z0-9._/-]+(\.git)?$'
+          if [[ ! "${INPUT_RELEASE_REF:-}" =~ $ref_re ]] || [[ "${INPUT_RELEASE_REF:-}" == *".."* ]]; then
+            fail_stage "invalid_release_ref"
+          fi
+          if [[ ! "${INPUT_RELEASE_SHA:-}" =~ $sha_re ]]; then
+            fail_stage "invalid_release_sha"
+          fi
+          if [[ ! "${RELEASE_LIB_REPO:-}" =~ $ssh_scp_re ]] && [[ ! "${RELEASE_LIB_REPO:-}" =~ $ssh_url_re ]]; then
+            fail_stage "invalid_repo_url"
+          fi
+          if [[ "${RELEASE_LIB_REPO}" == *".."* ]] || [[ "${RELEASE_LIB_REPO}" == *" "* ]]; then
+            fail_stage "invalid_repo_url"
+          fi
+          [ -n "${RELEASE_LIB_DEPLOY_KEY:-}" ] || fail_stage "missing_deploy_key"
+          [ -n "${RELEASE_LIB_KNOWN_HOSTS:-}" ] || fail_stage "missing_known_hosts"
+
+          if command -v cygpath >/dev/null 2>&1; then
+            TEMP_ROOT="$(cygpath -u "${RUNNER_TEMP:-/tmp}")"
+          else
+            TEMP_ROOT="${RUNNER_TEMP:-/tmp}"
+          fi
+          WORK_TMP="$(mktemp -d "${TEMP_ROOT%/}/cli-bld-XXXXXXXXXX")"
+          chmod 700 "$WORK_TMP"
+          STAGE_DIR="${TEMP_ROOT%/}/omnisolo-cli-stage-${MATRIX_PLATFORM}"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          chmod 700 "$STAGE_DIR"
+
+          scrub_file() {
+            local f="$1" sz=0
+            if [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ]; then
+              sz="$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]' || printf '0')"
+              if [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null; then
+                dd if=/dev/zero of="$f" bs=1 count="$sz" conv=notrunc >/dev/null 2>&1 || true
+              fi
+              rm -f "$f" >/dev/null 2>&1 || true
+            fi
+          }
+          cleanup_build() {
+            local rc=$?
+            set +e
+            scrub_file "$WORK_TMP/deploy_key"
+            scrub_file "$WORK_TMP/known_hosts"
+            rm -rf "$WORK_TMP" >/dev/null 2>&1 || true
+            if [ "$rc" -ne 0 ]; then
+              rm -rf "$STAGE_DIR" >/dev/null 2>&1 || true
+            fi
+            exit "$rc"
+          }
+          trap cleanup_build EXIT INT TERM
+
+          KEY_FILE="$WORK_TMP/deploy_key"
+          KH_FILE="$WORK_TMP/known_hosts"
+          printf '%s\n' "$RELEASE_LIB_DEPLOY_KEY" | tr -d '\r' > "$KEY_FILE"
+          printf '%s\n' "$RELEASE_LIB_KNOWN_HOSTS" | tr -d '\r' > "$KH_FILE"
+          chmod 600 "$KEY_FILE" "$KH_FILE"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            icacls.exe "$(cygpath -w "$KEY_FILE")" /inheritance:r /grant:r "${USERNAME}:F" >/dev/null 2>&1 || true
+            icacls.exe "$(cygpath -w "$KH_FILE")" /inheritance:r /grant:r "${USERNAME}:F" >/dev/null 2>&1 || true
+          fi
+
+          SSH_KEY_ARG="$KEY_FILE"
+          SSH_KH_ARG="$KH_FILE"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            SSH_KEY_ARG="$(cygpath -m "$KEY_FILE")"
+            SSH_KH_ARG="$(cygpath -m "$KH_FILE")"
+          fi
+          SSH_CMD="ssh -F /dev/null -i \"${SSH_KEY_ARG}\" -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"${SSH_KH_ARG}\" -o BatchMode=yes"
+
+          SRC_DIR="$WORK_TMP/src"
+          git init -q "$SRC_DIR" >/dev/null 2>&1 || fail_stage "git_init"
+          git -C "$SRC_DIR" config core.autocrlf false >/dev/null 2>&1 || fail_stage "git_config"
+          git -C "$SRC_DIR" config core.symlinks false >/dev/null 2>&1 || fail_stage "git_config"
+          git -C "$SRC_DIR" remote add origin "$RELEASE_LIB_REPO" >/dev/null 2>&1 || fail_stage "git_remote"
+          git -C "$SRC_DIR" -c core.sshCommand="$SSH_CMD" fetch --no-tags --depth=1 origin "refs/tags/${INPUT_RELEASE_REF}:refs/tags/${INPUT_RELEASE_REF}" >/dev/null 2>&1 || fail_stage "git_fetch_tag"
+          resolved_sha="$(git -C "$SRC_DIR" rev-parse --verify "refs/tags/${INPUT_RELEASE_REF}^{commit}" 2>/dev/null || true)"
+          if [ "$resolved_sha" != "$INPUT_RELEASE_SHA" ]; then
+            fail_stage "tag_sha_mismatch"
+          fi
+          git -C "$SRC_DIR" checkout --detach --force "$INPUT_RELEASE_SHA" >/dev/null 2>&1 || fail_stage "git_checkout"
+
+          if git -C "$SRC_DIR" ls-files -s | grep -qE '^(120000|160000) '; then
+            fail_stage "symlink_or_submodule_rejected"
+          fi
+          SOURCE_DATE_EPOCH="$(git -C "$SRC_DIR" show -s --format=%ct "$INPUT_RELEASE_SHA" 2>/dev/null || true)"
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || fail_stage "invalid_commit_epoch"
+
+          pkg_ver="$(tr -d '\r' < "$SRC_DIR/Cargo.toml" | awk '/^\[/{in_pkg=($0 ~ /^\[package\]/)} in_pkg && /^[[:space:]]*version[[:space:]]*=/{sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit}')"
+          if [ "${pkg_ver}" != "${INPUT_RELEASE_REF#v}" ]; then
+            fail_stage "version_parity_mismatch"
+          fi
+          if tr -d '\r' < "$SRC_DIR/Cargo.lock" | grep -E '^source = ' | grep -vq '^source = "registry+https://github.com/rust-lang/crates.io-index"$'; then
+            fail_stage "non_cratesio_dependency"
+          fi
+          [ -f "$SRC_DIR/LICENSE" ] && [ ! -L "$SRC_DIR/LICENSE" ] || fail_stage "missing_license"
+
+          rm -rf "$SRC_DIR/.git" >/dev/null 2>&1 || fail_stage "git_strip"
+          scrub_file "$KEY_FILE"
+          scrub_file "$KH_FILE"
+          unset RELEASE_LIB_REPO RELEASE_LIB_DEPLOY_KEY RELEASE_LIB_KNOWN_HOSTS GITHUB_TOKEN GH_TOKEN SSH_AUTH_SOCK SSH_AGENT_PID
+
+          if ! command -v cmake >/dev/null 2>&1; then
+            if [ "${MATRIX_OS}" = "linux" ]; then
+              sudo apt-get update >/dev/null 2>&1 || fail_stage "apt_update"
+              sudo apt-get install -y cmake >/dev/null 2>&1 || fail_stage "apt_cmake"
+            elif [ "${MATRIX_OS}" = "darwin" ] && command -v brew >/dev/null 2>&1; then
+              brew install cmake >/dev/null 2>&1 || fail_stage "brew_cmake"
+            fi
+          fi
+
+          if ! rustup run 1.95.0 rustc --version >/dev/null 2>&1; then
+            rustup toolchain install 1.95.0 --profile minimal --no-self-update >/dev/null 2>&1 || fail_stage "rustup_install"
+          fi
+
+          CARGO_DIR="$WORK_TMP/cargo"
+          TARGET_DIR="$WORK_TMP/target"
+          mkdir -p "$CARGO_DIR" "$TARGET_DIR"
+          chmod 700 "$CARGO_DIR" "$TARGET_DIR"
+
+          REMAP_SRC="$SRC_DIR"
+          REMAP_CARGO="$CARGO_DIR"
+          REMAP_RUSTUP="${RUSTUP_HOME:-${HOME}/.rustup}"
+          MANIFEST_ARG="$SRC_DIR/Cargo.toml"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            REMAP_SRC="$(cygpath -w "$SRC_DIR")"
+            REMAP_CARGO="$(cygpath -w "$CARGO_DIR")"
+            REMAP_RUSTUP="${RUSTUP_HOME:-${USERPROFILE}\\.rustup}"
+            MANIFEST_ARG="$(cygpath -w "$SRC_DIR/Cargo.toml")"
+            export CARGO_HOME="$REMAP_CARGO" CARGO_TARGET_DIR="$(cygpath -w "$TARGET_DIR")"
+          else
+            export CARGO_HOME="$CARGO_DIR" CARGO_TARGET_DIR="$TARGET_DIR"
+          fi
+
+          export RUSTFLAGS="--remap-path-prefix=${REMAP_SRC}=/src --remap-path-prefix=${REMAP_CARGO}=/cargo --remap-path-prefix=${REMAP_RUSTUP}=/rustup -C strip=symbols"
+          export CARGO_TERM_PROGRESS_WHEN=never
+          rustup run 1.95.0 cargo build --locked --release --bin omnisolo-release --manifest-path "$MANIFEST_ARG" >/dev/null 2>&1 || fail_stage "cargo_build"
+
+          BUILT_BIN="$TARGET_DIR/release/${BIN_NAME}"
+          [ -f "$BUILT_BIN" ] && [ ! -L "$BUILT_BIN" ] || fail_stage "binary_missing"
+          ver_out="$("$BUILT_BIN" --version 2>/dev/null | tr -d '\r' || true)"
+          if [ "$ver_out" != "omnisolo-release ${INPUT_RELEASE_REF#v}" ]; then
+            fail_stage "binary_version_mismatch"
+          fi
+
+          cp "$BUILT_BIN" "$STAGE_DIR/${BIN_NAME}" || fail_stage "stage_copy"
+          cp "$SRC_DIR/LICENSE" "$STAGE_DIR/LICENSE" || fail_stage "stage_copy"
+          chmod 500 "$STAGE_DIR/${BIN_NAME}"
+          chmod 400 "$STAGE_DIR/LICENSE"
+          printf '%s' "$SOURCE_DATE_EPOCH" > "$STAGE_DIR/epoch"
+          printf '%s' "$INPUT_RELEASE_REF" > "$STAGE_DIR/tag"
+
+      - name: Verify private OCI repository and push platform layer
+        env:
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          INPUT_RELEASE_REF: ${{ inputs.release_ref || vars.RELEASE_LIB_REF }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          OCI_OS: ${{ matrix.oci_os }}
+          OCI_ARCH: ${{ matrix.oci_arch }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set +x
+          set -euo pipefail
+          if command -v cygpath >/dev/null 2>&1; then
+            TEMP_ROOT="$(cygpath -u "${RUNNER_TEMP:-/tmp}")"
+          else
+            TEMP_ROOT="${RUNNER_TEMP:-/tmp}"
+          fi
+          STAGE_DIR="${TEMP_ROOT%/}/omnisolo-cli-stage-${MATRIX_PLATFORM}"
+          trap 'rm -rf "$STAGE_DIR" >/dev/null 2>&1 || true' EXIT INT TERM
+          if command -v cygpath >/dev/null 2>&1; then
+            export STAGE_HOST_DIR="$(cygpath -w "$STAGE_DIR")"
+          else
+            export STAGE_HOST_DIR="$STAGE_DIR"
+          fi
+
+          node --input-type=module <<'NODE'
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import zlib from 'node:zlib';
+
+          function fail(stage) {
+            const e = new Error(stage);
+            e.stage = stage;
+            throw e;
+          }
+
+          function safeFetch(urlStr, opts = {}, hops = 0) {
+            if (hops > 5) fail('http_redirects');
+            const parsed = new URL(urlStr);
+            if (parsed.protocol !== 'https:') fail('non_https_url');
+            return fetch(urlStr, { ...opts, redirect: 'manual' }).then((res) => {
+              if ([301, 302, 303, 307, 308].includes(res.status)) {
+                const loc = res.headers.get('location');
+                if (!loc) fail('redirect_missing_location');
+                const nextUrl = new URL(loc, parsed);
+                if (nextUrl.protocol !== 'https:') fail('redirect_non_https');
+                const nextHeaders = { ...(opts.headers || {}) };
+                if (nextUrl.origin !== parsed.origin) {
+                  delete nextHeaders.Authorization;
+                  delete nextHeaders.authorization;
+                }
+                const nextMethod = res.status === 303 ? 'GET' : (opts.method || 'GET');
+                const nextBody = nextMethod === 'GET' || nextMethod === 'HEAD' ? undefined : opts.body;
+                return safeFetch(nextUrl.toString(), { method: nextMethod, headers: nextHeaders, body: nextBody }, hops + 1);
+              }
+              return res;
+            });
+          }
+
+          function ustarHeader(name, size, mtime, mode) {
+            const buf = Buffer.alloc(512, 0);
+            buf.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8');
+            buf.write(mode.toString(8).padStart(7, '0') + '\0', 100, 8, 'ascii');
+            buf.write('0000000\0', 108, 8, 'ascii');
+            buf.write('0000000\0', 116, 8, 'ascii');
+            buf.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+            buf.write(mtime.toString(8).padStart(11, '0') + '\0', 136, 12, 'ascii');
+            buf.fill(0x20, 148, 156);
+            buf.write('0', 156, 1, 'ascii');
+            buf.write('ustar\0', 257, 6, 'ascii');
+            buf.write('00', 263, 2, 'ascii');
+            let sum = 0;
+            for (let i = 0; i < 512; i += 1) sum += buf[i];
+            buf.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+            return buf;
+          }
+
+          function buildTarGz(entries, mtime) {
+            const chunks = [];
+            for (const { name, data, mode } of entries) {
+              chunks.push(ustarHeader(name, data.length, mtime, mode));
+              chunks.push(data);
+              const rem = data.length % 512;
+              if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0));
+            }
+            chunks.push(Buffer.alloc(1024, 0));
+            const tarBuf = Buffer.concat(chunks);
+            const gzBuf = zlib.gzipSync(tarBuf, { level: 9 });
+            gzBuf.writeUInt32LE(0, 4);
+            gzBuf[9] = 3;
+            return { tarBuf, gzBuf };
+          }
+
+          async function main() {
+            const image = (process.env.RELEASE_LIB_OCI_IMAGE || '').trim();
+            const user = (process.env.RELEASE_LIB_OCI_USERNAME || '').trim();
+            const token = (process.env.RELEASE_LIB_OCI_TOKEN || '').trim();
+            const tag = (process.env.INPUT_RELEASE_REF || '').trim();
+            const osArch = (process.env.MATRIX_PLATFORM || '').trim();
+            const ociOs = (process.env.OCI_OS || '').trim();
+            const ociArch = (process.env.OCI_ARCH || '').trim();
+            const binName = (process.env.BIN_NAME || '').trim();
+            const stageDir = process.env.STAGE_HOST_DIR || '';
+
+            if (!/^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._/-]*$/.test(image) || image.includes('..') || image.includes('//') || image.endsWith('/')) {
+              fail('invalid_oci_image');
+            }
+            if (!user || !token || /[\r\n\0]/.test(user) || /[\r\n\0]/.test(token)) fail('missing_oci_creds');
+            if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(tag) || tag.includes('..')) fail('invalid_tag');
+            if (!/^[a-z0-9-]+$/.test(osArch)) fail('invalid_platform');
+            if (!['omnisolo-release', 'omnisolo-release.exe'].includes(binName)) fail('invalid_bin_name');
+
+            const epoch = Number(fs.readFileSync(path.join(stageDir, 'epoch'), 'utf8').trim());
+            if (!Number.isSafeInteger(epoch) || epoch < 0) fail('invalid_epoch');
+            const binData = fs.readFileSync(path.join(stageDir, binName));
+            const licData = fs.readFileSync(path.join(stageDir, 'LICENSE'));
+
+            const hubHost = 'hub.docker.com';
+            const authHost = 'auth.docker.io';
+            const regHost = 'registry-1.docker.io';
+
+            const hubRes = await safeFetch(`https://${hubHost}/v2/auth/token`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ identifier: user, secret: token }),
+            });
+            if (hubRes.status !== 200) fail('hub_auth_failed');
+            const hubJson = await hubRes.json();
+            const hubBearer = hubJson.access_token || hubJson.token || '';
+            if (!hubBearer) fail('hub_auth_missing_token');
+
+            const repoRes = await safeFetch(`https://${hubHost}/v2/repositories/${image}/`, {
+              headers: { Authorization: `Bearer ${hubBearer}`, Accept: 'application/json' },
+            });
+            if (repoRes.status !== 200) fail('hub_repo_check_failed');
+            const repoInfo = await repoRes.json();
+            if (repoInfo.is_private !== true) fail('oci_repo_not_private');
+
+            const scope = encodeURIComponent(`repository:${image}:pull,push`).replace(/%3A/g, ':');
+            const basic = Buffer.from(`${user}:${token}`, 'utf8').toString('base64');
+            const tokRes = await safeFetch(`https://${authHost}/token?service=registry.docker.io&scope=${scope}`, {
+              headers: { Authorization: `Basic ${basic}`, Accept: 'application/json' },
+            });
+            if (tokRes.status !== 200) fail('registry_auth_failed');
+            const tokJson = await tokRes.json();
+            const regBearer = tokJson.token || tokJson.access_token || '';
+            if (!regBearer) fail('registry_token_missing');
+            const regAuth = { Authorization: `Bearer ${regBearer}` };
+
+            async function uploadBlob(buf) {
+              const digest = 'sha256:' + crypto.createHash('sha256').update(buf).digest('hex');
+              const headRes = await safeFetch(`https://${regHost}/v2/${image}/blobs/${digest}`, { method: 'HEAD', headers: regAuth });
+              if (headRes.status === 200) return digest;
+              const initRes = await safeFetch(`https://${regHost}/v2/${image}/blobs/uploads/`, { method: 'POST', headers: regAuth });
+              if (initRes.status !== 200 && initRes.status !== 202) fail('blob_upload_init');
+              const loc = initRes.headers.get('location');
+              if (!loc) fail('blob_upload_location');
+              const upUrl = new URL(loc, `https://${regHost}/`);
+              upUrl.searchParams.set('digest', digest);
+              const putRes = await safeFetch(upUrl.toString(), {
+                method: 'PUT',
+                headers: { ...regAuth, 'Content-Type': 'application/octet-stream', 'Content-Length': String(buf.length) },
+                body: buf,
+              });
+              if (putRes.status !== 200 && putRes.status !== 201) fail('blob_upload_put');
+              return digest;
+            }
+
+            const { tarBuf, gzBuf } = buildTarGz([
+              { name: 'LICENSE', data: licData, mode: 0o644 },
+              { name: binName, data: binData, mode: 0o755 },
+            ], epoch);
+            const diffId = 'sha256:' + crypto.createHash('sha256').update(tarBuf).digest('hex');
+            const layerDigest = await uploadBlob(gzBuf);
+            const layerHex = layerDigest.split(':')[1];
+
+            const cfgBuf = Buffer.from(JSON.stringify({
+              architecture: ociArch,
+              os: ociOs,
+              config: { Entrypoint: [`/${binName}`] },
+              rootfs: { type: 'layers', diff_ids: [diffId] },
+            }), 'utf8');
+            const cfgDigest = await uploadBlob(cfgBuf);
+
+            const manifestBuf = Buffer.from(JSON.stringify({
+              schemaVersion: 2,
+              mediaType: 'application/vnd.oci.image.manifest.v1+json',
+              config: {
+                mediaType: 'application/vnd.oci.image.config.v1+json',
+                digest: cfgDigest,
+                size: cfgBuf.length,
+              },
+              layers: [{
+                mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+                digest: layerDigest,
+                size: gzBuf.length,
+              }],
+            }), 'utf8');
+            const manifestTag = `release-cli-${tag}-${osArch}`;
+            const putManifestRes = await safeFetch(`https://${regHost}/v2/${image}/manifests/${manifestTag}`, {
+              method: 'PUT',
+              headers: { ...regAuth, 'Content-Type': 'application/vnd.oci.image.manifest.v1+json' },
+              body: manifestBuf,
+            });
+            if (putManifestRes.status !== 200 && putManifestRes.status !== 201) fail('manifest_put');
+            const manifestDigest = 'sha256:' + crypto.createHash('sha256').update(manifestBuf).digest('hex');
+
+            if (!/^[0-9a-f]{64}$/.test(layerHex) || !/^sha256:[0-9a-f]{64}$/.test(manifestDigest)) fail('digest_sanity');
+            process.stdout.write(`OCI_LAYER_SHA256 ${osArch} ${layerHex}\nOCI_MANIFEST_DIGEST ${osArch} ${manifestDigest}\n`);
+          }
+
+          try {
+            await main();
+          } catch (err) {
+            const st = err && typeof err.stage === 'string' && /^[a-z0-9_]+$/.test(err.stage) ? err.stage : 'oci_push';
+            process.stderr.write(`[build-release-cli] ERROR: stage=${st}\n`);
+            process.exit(1);
+          }
+          NODE
+
+      - name: Scrub temporary build and stage files
+        if: always()
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set +x
+          set -euo pipefail
+          if command -v cygpath >/dev/null 2>&1; then
+            TEMP_ROOT="$(cygpath -u "${RUNNER_TEMP:-/tmp}")"
+          else
+            TEMP_ROOT="${RUNNER_TEMP:-/tmp}"
+          fi
+          scrub_dir_files() {
+            local d="$1"
+            [ -d "$d" ] || return 0
+            while IFS= read -r -d '' f; do
+              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              local sz
+              sz="$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]' || printf '0')"
+              if [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null; then
+                dd if=/dev/zero of="$f" bs=1 count="$sz" conv=notrunc >/dev/null 2>&1 || true
+              fi
+              rm -f "$f" >/dev/null 2>&1 || true
+            done < <(find "$d" -type f -print0 2>/dev/null)
+            rm -rf "$d" >/dev/null 2>&1 || true
+          }
+          scrub_dir_files "${TEMP_ROOT%/}/omnisolo-cli-stage-${MATRIX_PLATFORM}"
+          for d in "${TEMP_ROOT%/}"/cli-bld-*; do
+            [ -e "$d" ] && scrub_dir_files "$d"
+          done
+
+  publish-index:
+    name: Publish Multi-Platform OCI Index
+    needs: [policy, build-push]
+    if: ${{ !cancelled() && needs.policy.result == 'success' && needs.build-push.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    environment: release-source-approval
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Reject debug mode
+        run: |
+          set +x
+          set -euo pipefail
+          if [ "${RUNNER_DEBUG:-0}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-false}" = "true" ] || [ "${ACTIONS_RUNNER_DEBUG:-false}" = "true" ]; then
+            echo "[build-release-cli] Debug logging is not allowed." >&2
+            exit 1
+          fi
+
+      - name: Checkout builder repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - name: Verify private repository and push multi-platform OCI index
+        env:
+          RELEASE_LIB_OCI_IMAGE: ${{ secrets.RELEASE_LIB_OCI_IMAGE }}
+          RELEASE_LIB_OCI_USERNAME: ${{ secrets.RELEASE_LIB_OCI_USERNAME }}
+          RELEASE_LIB_OCI_TOKEN: ${{ secrets.RELEASE_LIB_OCI_TOKEN }}
+          INPUT_RELEASE_REF: ${{ inputs.release_ref || vars.RELEASE_LIB_REF }}
+        run: |
+          set +x
+          set -euo pipefail
+          WORK_IDX="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cli-idx-XXXXXXXXXX")"
+          chmod 700 "$WORK_IDX"
+          trap 'rm -rf "$WORK_IDX" >/dev/null 2>&1 || true' EXIT INT TERM
+          node --input-type=module <<'NODE'
+          import crypto from 'node:crypto';
+
+          function fail(stage) {
+            const e = new Error(stage);
+            e.stage = stage;
+            throw e;
+          }
+
+          function safeFetch(urlStr, opts = {}, hops = 0) {
+            if (hops > 5) fail('http_redirects');
+            const parsed = new URL(urlStr);
+            if (parsed.protocol !== 'https:') fail('non_https_url');
+            return fetch(urlStr, { ...opts, redirect: 'manual' }).then((res) => {
+              if ([301, 302, 303, 307, 308].includes(res.status)) {
+                const loc = res.headers.get('location');
+                if (!loc) fail('redirect_missing_location');
+                const nextUrl = new URL(loc, parsed);
+                if (nextUrl.protocol !== 'https:') fail('redirect_non_https');
+                const nextHeaders = { ...(opts.headers || {}) };
+                if (nextUrl.origin !== parsed.origin) {
+                  delete nextHeaders.Authorization;
+                  delete nextHeaders.authorization;
+                }
+                const nextMethod = res.status === 303 ? 'GET' : (opts.method || 'GET');
+                const nextBody = nextMethod === 'GET' || nextMethod === 'HEAD' ? undefined : opts.body;
+                return safeFetch(nextUrl.toString(), { method: nextMethod, headers: nextHeaders, body: nextBody }, hops + 1);
+              }
+              return res;
+            });
+          }
+
+          async function main() {
+            const image = (process.env.RELEASE_LIB_OCI_IMAGE || '').trim();
+            const user = (process.env.RELEASE_LIB_OCI_USERNAME || '').trim();
+            const token = (process.env.RELEASE_LIB_OCI_TOKEN || '').trim();
+            const tag = (process.env.INPUT_RELEASE_REF || '').trim();
+
+            if (!/^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._/-]*$/.test(image) || image.includes('..') || image.includes('//') || image.endsWith('/')) {
+              fail('invalid_oci_image');
+            }
+            if (!user || !token || /[\r\n\0]/.test(user) || /[\r\n\0]/.test(token)) fail('missing_oci_creds');
+            if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(tag) || tag.includes('..')) fail('invalid_tag');
+
+            const hubHost = 'hub.docker.com';
+            const authHost = 'auth.docker.io';
+            const regHost = 'registry-1.docker.io';
+
+            const hubRes = await safeFetch(`https://${hubHost}/v2/auth/token`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ identifier: user, secret: token }),
+            });
+            if (hubRes.status !== 200) fail('hub_auth_failed');
+            const hubJson = await hubRes.json();
+            const hubBearer = hubJson.access_token || hubJson.token || '';
+            if (!hubBearer) fail('hub_auth_missing_token');
+
+            const repoRes = await safeFetch(`https://${hubHost}/v2/repositories/${image}/`, {
+              headers: { Authorization: `Bearer ${hubBearer}`, Accept: 'application/json' },
+            });
+            if (repoRes.status !== 200) fail('hub_repo_check_failed');
+            const repoInfo = await repoRes.json();
+            if (repoInfo.is_private !== true) fail('oci_repo_not_private');
+
+            const scope = encodeURIComponent(`repository:${image}:pull,push`).replace(/%3A/g, ':');
+            const basic = Buffer.from(`${user}:${token}`, 'utf8').toString('base64');
+            const tokRes = await safeFetch(`https://${authHost}/token?service=registry.docker.io&scope=${scope}`, {
+              headers: { Authorization: `Basic ${basic}`, Accept: 'application/json' },
+              method: 'GET',
+            });
+            if (tokRes.status !== 200) fail('registry_auth_failed');
+            const tokJson = await tokRes.json();
+            const regBearer = tokJson.token || tokJson.access_token || '';
+            if (!regBearer) fail('registry_token_missing');
+            const regAuth = { Authorization: `Bearer ${regBearer}` };
+
+            const targets = [
+              ['linux-x86_64', 'linux', 'amd64'],
+              ['linux-aarch64', 'linux', 'arm64'],
+              ['darwin-arm64', 'darwin', 'arm64'],
+              ['windows-x86_64', 'windows', 'amd64'],
+            ];
+            const indexManifests = [];
+            const layerLines = [];
+
+            for (const [osArch, ociOs, ociArch] of targets) {
+              const mRes = await safeFetch(`https://${regHost}/v2/${image}/manifests/release-cli-${tag}-${osArch}`, {
+                headers: { ...regAuth, Accept: 'application/vnd.oci.image.manifest.v1+json' },
+              });
+              if (mRes.status !== 200) fail('manifest_fetch');
+              const rawBytes = Buffer.from(await mRes.arrayBuffer());
+              const digest = 'sha256:' + crypto.createHash('sha256').update(rawBytes).digest('hex');
+              const hdrDigest = mRes.headers.get('docker-content-digest');
+              if (hdrDigest && hdrDigest !== digest) fail('manifest_digest_mismatch');
+
+              const manifest = JSON.parse(rawBytes.toString('utf8'));
+              if (!Array.isArray(manifest.layers) || manifest.layers.length !== 1) fail('manifest_layer_count');
+              const layerDigest = manifest.layers[0].digest || '';
+              if (!/^sha256:[0-9a-f]{64}$/.test(layerDigest)) fail('invalid_layer_digest');
+              const cfgDigest = manifest.config && manifest.config.digest;
+              if (!/^sha256:[0-9a-f]{64}$/.test(cfgDigest || '')) fail('invalid_config_digest');
+
+              const cfgRes = await safeFetch(`https://${regHost}/v2/${image}/blobs/${cfgDigest}`, { headers: regAuth });
+              if (cfgRes.status !== 200) fail('config_fetch');
+              const cfg = await cfgRes.json();
+              if (cfg.os !== ociOs || cfg.architecture !== ociArch) fail('platform_mismatch');
+
+              indexManifests.push({
+                mediaType: 'application/vnd.oci.image.manifest.v1+json',
+                digest,
+                size: rawBytes.length,
+                platform: { architecture: ociArch, os: ociOs },
+              });
+              const hex = layerDigest.split(':')[1];
+              layerLines.push(`OCI_LAYER_SHA256 ${osArch} ${hex}\n`);
+            }
+
+            const idxBuf = Buffer.from(JSON.stringify({
+              schemaVersion: 2,
+              mediaType: 'application/vnd.oci.image.index.v1+json',
+              manifests: indexManifests,
+            }), 'utf8');
+
+            for (const idxTag of [`release-cli-${tag}`, 'release-cli-latest']) {
+              const putRes = await safeFetch(`https://${regHost}/v2/${image}/manifests/${idxTag}`, {
+                method: 'PUT',
+                headers: { ...regAuth, 'Content-Type': 'application/vnd.oci.image.index.v1+json' },
+                body: idxBuf,
+              });
+              if (putRes.status !== 200 && putRes.status !== 201) fail('index_put');
+            }
+            process.stdout.write(layerLines.join(''));
+          }
+
+          try {
+            await main();
+          } catch (err) {
+            const st = err && typeof err.stage === 'string' && /^[a-z0-9_]+$/.test(err.stage) ? err.stage : 'index_publish';
+            process.stderr.write(`[build-release-cli] ERROR: stage=${st}\n`);
+            process.exit(1);
+          }
+          NODE
