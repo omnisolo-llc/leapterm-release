@@ -43,6 +43,16 @@ if env -i PATH="$PATH" \
 fi
 
 echo "[bootstrap-contracts] 4/4 Checking public-repo safety invariants, v0.1.1 wiring, and RED mutation contracts"
+# Resolve the active Git Bash / POSIX bash binary explicitly so Windows CreateProcessW
+# does not intercept bare "bash" with C:\Windows\System32\bash.exe (WSL stub).
+BASH_BIN="${BASH:-bash}"
+if command -v cygpath >/dev/null 2>&1; then
+  if [[ "$BASH_BIN" != *.exe && "$BASH_BIN" != *.EXE && -f "${BASH_BIN}.exe" ]]; then
+    BASH_BIN="${BASH_BIN}.exe"
+  fi
+  BASH_BIN="$(cygpath -w "$BASH_BIN")"
+fi
+export BASH_BIN
 python3 -B - "$REPO_ROOT" <<'PY'
 import os, pathlib, re, shutil, subprocess, sys, tempfile, textwrap
 
@@ -270,17 +280,21 @@ if not scrub_m:
     print("[bootstrap-contracts] ERROR: Could not extract scrub step script from build-release-cli.yml", file=sys.stderr)
     sys.exit(1)
 scrub_script = textwrap.dedent(scrub_m.group(1))
+bash_bin = os.environ.get("BASH_BIN") or shutil.which("bash") or "bash"
 with tempfile.TemporaryDirectory() as tmp:
     empty_tmp = pathlib.Path(tmp) / "empty"
     empty_tmp.mkdir()
     r_empty = subprocess.run(
-        ["bash", "-c", scrub_script],
+        [bash_bin, "-c", scrub_script],
         env={**os.environ, "RUNNER_TEMP": str(empty_tmp), "MATRIX_PLATFORM": "linux-x86_64"},
         capture_output=True,
         text=True,
     )
     if r_empty.returncode != 0:
-        print(f"[bootstrap-contracts] ERROR: Scrub step failed on empty RUNNER_TEMP (rc={r_empty.returncode}): {r_empty.stderr}", file=sys.stderr)
+        print(
+            f"[bootstrap-contracts] ERROR: Scrub step failed on empty RUNNER_TEMP (rc={r_empty.returncode}, bash={bash_bin!r}): stderr={r_empty.stderr!r} stdout={r_empty.stdout!r}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     pop_tmp = pathlib.Path(tmp) / "pop"
@@ -289,13 +303,16 @@ with tempfile.TemporaryDirectory() as tmp:
     (pop_tmp / "omnisolo-cli-stage-linux-x86_64").mkdir(parents=True)
     (pop_tmp / "omnisolo-cli-stage-linux-x86_64" / "omnisolo-release").write_bytes(b"binary-bytes")
     r_pop = subprocess.run(
-        ["bash", "-c", scrub_script],
+        [bash_bin, "-c", scrub_script],
         env={**os.environ, "RUNNER_TEMP": str(pop_tmp), "MATRIX_PLATFORM": "linux-x86_64"},
         capture_output=True,
         text=True,
     )
     if r_pop.returncode != 0 or list(pop_tmp.iterdir()):
-        print(f"[bootstrap-contracts] ERROR: Scrub step failed to clean temp dirs (rc={r_pop.returncode}, left={list(pop_tmp.iterdir())})", file=sys.stderr)
+        print(
+            f"[bootstrap-contracts] ERROR: Scrub step failed to clean temp dirs (rc={r_pop.returncode}, bash={bash_bin!r}, left={list(pop_tmp.iterdir())}, stderr={r_pop.stderr!r}, stdout={r_pop.stdout!r})",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
 # RED-before-GREEN self-checks against temporary mutated workflow copies
