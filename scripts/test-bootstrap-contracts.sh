@@ -54,7 +54,7 @@ if command -v cygpath >/dev/null 2>&1; then
 fi
 export BASH_BIN
 python3 -B - "$REPO_ROOT" <<'PY'
-import os, pathlib, re, shutil, subprocess, sys, tempfile, textwrap
+import hashlib, os, pathlib, re, shutil, subprocess, sys, tempfile, textwrap
 
 root = pathlib.Path(sys.argv[1])
 forbidden = [
@@ -316,6 +316,39 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
     for forbidden_par in ("ci/publish-agent-repo.mjs", "ci/agent-repo-backends.mjs", "ci/test_publish_agent_repo.mjs"):
         if forbidden_par in par_yml:
             errs.append(f"publish-agent-repo.yml must not reference retired script: {forbidden_par}")
+
+    # --no-source / -NoSource must scrub SSH credentials and SOURCE_REPO while preserving
+    # SOURCE_REPOSITORY (gated downstream by release.toml target pass_env allowlists).
+    boot_sh_fp = tree_root / "scripts" / "bootstrap-release.sh"
+    if boot_sh_fp.exists():
+        boot_sh = boot_sh_fp.read_text(encoding="utf-8")
+        sh_scrub = re.search(r'if \[ "\$REQUIRE_SOURCE" -eq 0 \]; then\n\s+unset ([^\n]+)\nfi', boot_sh)
+        if not sh_scrub:
+            errs.append("bootstrap-release.sh missing --no-source unset block")
+        else:
+            sh_unset_vars = sh_scrub.group(1).split()
+            for req_var in ("SOURCE_DEPLOY_KEY", "SOURCE_KNOWN_HOSTS", "SOURCE_REPO"):
+                if req_var not in sh_unset_vars:
+                    errs.append(f"bootstrap-release.sh --no-source must unset {req_var}")
+            if "SOURCE_REPOSITORY" in sh_unset_vars:
+                errs.append("bootstrap-release.sh --no-source must preserve SOURCE_REPOSITORY")
+
+    boot_ps1_fp = tree_root / "scripts" / "bootstrap-release.ps1"
+    if boot_ps1_fp.exists():
+        boot_ps1 = boot_ps1_fp.read_text(encoding="utf-8")
+        ps1_scrub = re.search(
+            r"if \(\$NoSource\) \{\r?\n\s+Remove-Item ([^\r\n]+?)\s+-ErrorAction SilentlyContinue\r?\n\s+\}",
+            boot_ps1,
+        )
+        if not ps1_scrub:
+            errs.append("bootstrap-release.ps1 missing -NoSource Remove-Item block")
+        else:
+            ps1_unset_vars = [tok.strip().rstrip(",") for tok in ps1_scrub.group(1).split(",") if tok.strip()]
+            for req_var in ("Env:SOURCE_DEPLOY_KEY", "Env:SOURCE_KNOWN_HOSTS", "Env:SOURCE_REPO"):
+                if req_var not in ps1_unset_vars:
+                    errs.append(f"bootstrap-release.ps1 -NoSource must remove {req_var}")
+            if "Env:SOURCE_REPOSITORY" in ps1_unset_vars:
+                errs.append("bootstrap-release.ps1 -NoSource must preserve Env:SOURCE_REPOSITORY")
     return errs
 
 
@@ -380,6 +413,92 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         sys.exit(1)
 
+# Live runtime check (POSIX): --no-source preserves SOURCE_REPOSITORY and unsets
+# SOURCE_DEPLOY_KEY, SOURCE_KNOWN_HOSTS, SOURCE_REPO (including when copied via alias),
+# and RELEASE_LIB_* before invoking the verified cached CLI binary.
+if hasattr(os, "uname") and os.uname().sysname in ("Linux", "Darwin"):
+    uname = os.uname()
+    os_arch_map = {
+        ("Linux", "x86_64"): "linux-x86_64",
+        ("Linux", "aarch64"): "linux-aarch64",
+        ("Linux", "arm64"): "linux-aarch64",
+        ("Darwin", "arm64"): "darwin-arm64",
+        ("Darwin", "aarch64"): "darwin-arm64",
+    }
+    cache_arch = os_arch_map.get((uname.sysname, uname.machine), f"{uname.sysname.lower()}-{uname.machine}")
+    pin_sha = "0123456789abcdef0123456789abcdef01234567"
+    probe_bytes = (
+        b"#!/bin/sh\n"
+        b"printf 'SOURCE_REPOSITORY=%s\\n' \"${SOURCE_REPOSITORY-__UNSET__}\"\n"
+        b"printf 'SOURCE_REPO=%s\\n' \"${SOURCE_REPO-__UNSET__}\"\n"
+        b"printf 'SOURCE_DEPLOY_KEY=%s\\n' \"${SOURCE_DEPLOY_KEY-__UNSET__}\"\n"
+        b"printf 'SOURCE_KNOWN_HOSTS=%s\\n' \"${SOURCE_KNOWN_HOSTS-__UNSET__}\"\n"
+        b"printf 'RELEASE_LIB_REPO=%s\\n' \"${RELEASE_LIB_REPO-__UNSET__}\"\n"
+        b"printf 'RELEASE_LIB_DEPLOY_KEY=%s\\n' \"${RELEASE_LIB_DEPLOY_KEY-__UNSET__}\"\n"
+        b"printf 'RELEASE_LIB_KNOWN_HOSTS=%s\\n' \"${RELEASE_LIB_KNOWN_HOSTS-__UNSET__}\"\n"
+    )
+    probe_sha = hashlib.sha256(probe_bytes).hexdigest()
+    expected_env_out = {
+        "SOURCE_REPOSITORY": "example-org/app-source",
+        "SOURCE_REPO": "__UNSET__",
+        "SOURCE_DEPLOY_KEY": "__UNSET__",
+        "SOURCE_KNOWN_HOSTS": "__UNSET__",
+        "RELEASE_LIB_REPO": "__UNSET__",
+        "RELEASE_LIB_DEPLOY_KEY": "__UNSET__",
+        "RELEASE_LIB_KNOWN_HOSTS": "__UNSET__",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        runner_tmp = pathlib.Path(tmp) / "rtmp"
+        runner_tmp.mkdir(mode=0o700)
+        os.chmod(runner_tmp, 0o700)
+        cache_dir = runner_tmp / "omnisolo-release-bin"
+        cache_dir.mkdir(mode=0o700)
+        os.chmod(cache_dir, 0o700)
+        probe_bin = cache_dir / f"omnisolo-release-{pin_sha}-{cache_arch}"
+        probe_bin.write_bytes(probe_bytes)
+        os.chmod(probe_bin, 0o500)
+        sidecar = cache_dir / f"{probe_bin.name}.sha256"
+        sidecar.write_text(f"{probe_sha}\nsource:{pin_sha}\n", encoding="utf-8")
+        os.chmod(sidecar, 0o400)
+        for case_label, set_source_repo in (
+            ("SOURCE_REPO and SOURCE_REPOSITORY set", True),
+            ("only SOURCE_REPOSITORY set", False),
+        ):
+            probe_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "RUNNER_TEMP": str(runner_tmp),
+                "RELEASE_LIB_REPO": "git@github.com:example-org/release-lib.git",
+                "RELEASE_LIB_REF": "v0.1.1",
+                "RELEASE_LIB_SHA": pin_sha,
+                "RELEASE_LIB_DEPLOY_KEY": "example-lib-key-material",
+                "RELEASE_LIB_KNOWN_HOSTS": "example-lib-known-hosts",
+                "SOURCE_REPOSITORY": "example-org/app-source",
+                "SOURCE_DEPLOY_KEY": "example-src-key-material",
+                "SOURCE_KNOWN_HOSTS": "example-src-known-hosts",
+            }
+            if set_source_repo:
+                probe_env["SOURCE_REPO"] = "git@github.com:example-org/app-source.git"
+            r_probe = subprocess.run(
+                [bash_bin, str(root / "scripts" / "bootstrap-release.sh"), "--no-source", "--", "--probe"],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+            )
+            if r_probe.returncode != 0:
+                print(
+                    f"[bootstrap-contracts] ERROR: --no-source runtime probe ({case_label}) failed (rc={r_probe.returncode}): stderr={r_probe.stderr!r} stdout={r_probe.stdout!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            observed = dict(line.split("=", 1) for line in r_probe.stdout.splitlines() if "=" in line)
+            if observed != expected_env_out:
+                print(
+                    f"[bootstrap-contracts] ERROR: --no-source env mismatch ({case_label}): expected={expected_env_out!r} got={observed!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+    print("[bootstrap-contracts] Live --no-source environment preservation probe passed (2/2).")
+
 # RED-before-GREEN self-checks against temporary mutated workflow copies
 mutations = [
     ("build-release-cli.yml", "actions/cache added", lambda s: s + "\n      - uses: actions/cache@0000000000000000000000000000000000000000\n"),
@@ -418,6 +537,65 @@ for wf_name, desc, mutator in mutations:
             sys.exit(1)
 
 print(f"[bootstrap-contracts] RED workflow mutation self-checks passed ({len(mutations)}/{len(mutations)} rejected).")
+
+script_mutations = [
+    (
+        "bootstrap-release.sh",
+        "--no-source unsets SOURCE_REPOSITORY",
+        lambda s: s.replace(
+            "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+            "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO SOURCE_REPOSITORY",
+            1,
+        ),
+    ),
+    (
+        "bootstrap-release.sh",
+        "--no-source omits SOURCE_DEPLOY_KEY",
+        lambda s: s.replace(
+            "unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO",
+            "unset SOURCE_KNOWN_HOSTS SOURCE_REPO",
+            1,
+        ),
+    ),
+    (
+        "bootstrap-release.ps1",
+        "-NoSource removes Env:SOURCE_REPOSITORY",
+        lambda s: s.replace(
+            "Env:SOURCE_DEPLOY_KEY, Env:SOURCE_KNOWN_HOSTS, Env:SOURCE_REPO -ErrorAction",
+            "Env:SOURCE_DEPLOY_KEY, Env:SOURCE_KNOWN_HOSTS, Env:SOURCE_REPO, Env:SOURCE_REPOSITORY -ErrorAction",
+            1,
+        ),
+    ),
+    (
+        "bootstrap-release.ps1",
+        "-NoSource omits Env:SOURCE_DEPLOY_KEY",
+        lambda s: s.replace(
+            "Env:SOURCE_DEPLOY_KEY, Env:SOURCE_KNOWN_HOSTS, Env:SOURCE_REPO -ErrorAction",
+            "Env:SOURCE_KNOWN_HOSTS, Env:SOURCE_REPO -ErrorAction",
+            1,
+        ),
+    ),
+]
+for sf_name, desc, mutator in script_mutations:
+    with tempfile.TemporaryDirectory() as tmp:
+        troot = pathlib.Path(tmp)
+        (troot / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (troot / "scripts").mkdir(parents=True, exist_ok=True)
+        for sf in ("bootstrap-release.sh", "bootstrap-release.ps1"):
+            shutil.copy2(root / "scripts" / sf, troot / "scripts" / sf)
+        for wf in (root / ".github" / "workflows").glob("*.yml"):
+            shutil.copy2(wf, troot / ".github" / "workflows" / wf.name)
+        target = troot / "scripts" / sf_name
+        mutated = mutator(target.read_text(encoding="utf-8"))
+        if mutated == target.read_text(encoding="utf-8"):
+            print(f"[bootstrap-contracts] ERROR: RED mutation '{desc}' in {sf_name} was a no-op!", file=sys.stderr)
+            sys.exit(1)
+        target.write_text(mutated, encoding="utf-8")
+        if not audit_tree(troot):
+            print(f"[bootstrap-contracts] ERROR: RED mutation '{desc}' in {sf_name} was not rejected!", file=sys.stderr)
+            sys.exit(1)
+
+print(f"[bootstrap-contracts] RED script mutation self-checks passed ({len(script_mutations)}/{len(script_mutations)} rejected).")
 PY
 
 echo "[bootstrap-contracts] All Batches 1-5 bootstrap, v0.1.1 OCI, and public-boundary contracts passed."
