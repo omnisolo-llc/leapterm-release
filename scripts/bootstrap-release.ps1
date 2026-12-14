@@ -381,8 +381,8 @@ $CachedSha = $null
 
 if (-not [string]::IsNullOrEmpty($env:RUNNER_TEMP) -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container) -and -not (Test-IsReparsePoint $env:RUNNER_TEMP) -and -not [string]::IsNullOrEmpty($CacheShaId)) {
     $RunnerCanon = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
-    $BinCacheDir = Join-Path $RunnerCanon 'omnisolo-release-bin'
-    $CachedBin = Join-Path $BinCacheDir "omnisolo-release-$CacheShaId-$CacheArch.exe"
+    $BinCacheDir = Join-Path $RunnerCanon 'omni-release-bin'
+    $CachedBin = Join-Path $BinCacheDir "omni-release-$CacheShaId-$CacheArch.exe"
     $CachedSha = "$CachedBin.sha256"
 
     if (Test-IsReparsePoint $BinCacheDir) {
@@ -457,7 +457,7 @@ function Read-ExactBytes([System.IO.Stream]$Stream, [byte[]]$Buf, [int]$Count) {
 
 function Expand-HardenedTarGz([string]$ArchivePath, [string]$ExtractDir) {
     $extractCanon = [System.IO.Path]::GetFullPath($ExtractDir) + [System.IO.Path]::DirectorySeparatorChar
-    $targetExe = Join-Path $ExtractDir 'omnisolo-release.exe'
+    $targetExe = Join-Path $ExtractDir 'omni-release.exe'
     $found = $false
     $fs = [System.IO.File]::OpenRead($ArchivePath)
     $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
@@ -487,7 +487,7 @@ function Expand-HardenedTarGz([string]$ArchivePath, [string]$ExtractDir) {
                 $pbuf = New-Object byte[] $pad
                 if ((Read-ExactBytes $gz $pbuf ([int]$pad)) -ne $pad) { throw 'Truncated tar padding.' }
             }
-            if (($tf -in @('0', [char]0)) -and ($full -in @('omnisolo-release.exe', './omnisolo-release.exe'))) {
+            if (($tf -in @('0', [char]0)) -and ($full -in @('omni-release.exe', './omni-release.exe'))) {
                 $destCanon = [System.IO.Path]::GetFullPath($targetExe)
                 if (-not $destCanon.StartsWith($extractCanon, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe tar destination.' }
                 [System.IO.File]::WriteAllBytes($targetExe, $data)
@@ -498,7 +498,7 @@ function Expand-HardenedTarGz([string]$ArchivePath, [string]$ExtractDir) {
         $gz.Dispose()
         $fs.Dispose()
     }
-    if (-not $found) { throw 'Prebuilt tar archive missing omnisolo-release.exe.' }
+    if (-not $found) { throw 'Prebuilt tar archive missing omni-release.exe.' }
     return $targetExe
 }
 
@@ -568,7 +568,7 @@ try {
                 try {
                     $metaText = Invoke-HardenedDownload $metaUrl 'Bearer' $BinToken 'application/vnd.github+json' ''
                     $metaObj = $metaText | ConvertFrom-Json
-                    $assetName = "omnisolo-release-$($env:RELEASE_LIB_REF)-$OsArch.zip"
+                    $assetName = "omni-release-$($env:RELEASE_LIB_REF)-$OsArch.zip"
                     $assetsList = if ($metaObj -and $metaObj.PSObject.Properties['assets'] -and $null -ne $metaObj.assets) { @($metaObj.assets) } else { @() }
                     $hit = @($assetsList | Where-Object { $_ -and $_.PSObject.Properties['name'] -and ($_.name -eq $assetName) }) | Select-Object -First 1
                     if ($null -eq $hit -or -not $hit.PSObject.Properties['url'] -or [string]::IsNullOrEmpty([string]$hit.url)) {
@@ -614,7 +614,7 @@ try {
                 $targetExe = Expand-HardenedTarGz $archivePath $extractDir
             } else {
                 $extractCanon = [System.IO.Path]::GetFullPath($extractDir) + [System.IO.Path]::DirectorySeparatorChar
-                $targetExe = Join-Path $extractDir 'omnisolo-release.exe'
+                $targetExe = Join-Path $extractDir 'omni-release.exe'
                 $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
                 try {
                     $exeEntry = $null
@@ -623,9 +623,9 @@ try {
                         if ([string]::IsNullOrEmpty($fn) -or $fn.StartsWith('/') -or $fn.StartsWith('\') -or $fn.Contains('\') -or $fn.Contains(':') -or ($fn.Split('/') -contains '..')) { throw 'Refusing prebuilt zip archive with unsafe entry path.' }
                         $unixType = (($entry.ExternalAttributes -shr 16) -band 0xF000)
                         if ($unixType -eq 0xA000 -or (($entry.ExternalAttributes -band 0x400) -ne 0)) { throw 'Refusing prebuilt zip archive containing symbolic link or reparse point.' }
-                        if ($fn -eq 'omnisolo-release.exe') { $exeEntry = $entry }
+                        if ($fn -eq 'omni-release.exe') { $exeEntry = $entry }
                     }
-                    if ($null -eq $exeEntry) { throw 'Prebuilt zip archive missing omnisolo-release.exe.' }
+                    if ($null -eq $exeEntry) { throw 'Prebuilt zip archive missing omni-release.exe.' }
                     if (-not [System.IO.Path]::GetFullPath($targetExe).StartsWith($extractCanon, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing extracted path outside staging directory.' }
                     $inStream = $exeEntry.Open()
                     try {
@@ -642,7 +642,7 @@ try {
             } else {
                 $bootBinDir = Join-Path $BootDir 'bin'
                 New-Item -ItemType Directory -Path $bootBinDir -Force | Out-Null
-                $bootExe = Join-Path $bootBinDir 'omnisolo-release.exe'
+                $bootExe = Join-Path $bootBinDir 'omni-release.exe'
                 Move-Item -LiteralPath $targetExe -Destination $bootExe -Force
                 $BinPath = $bootExe
             }
@@ -722,7 +722,7 @@ try {
 
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = if ($hasRustup) { 'rustup' } else { 'cargo' }
-        $cargoSubArgs = "build --locked --release --bin omnisolo-release --manifest-path `"$(Join-Path $LibDir 'Cargo.toml')`""
+        $cargoSubArgs = "build --locked --release --bin omni-release --manifest-path `"$(Join-Path $LibDir 'Cargo.toml')`""
         $psi.Arguments = if ($hasRustup) { "run $RustVersion cargo $cargoSubArgs" } else { $cargoSubArgs }
         $psi.UseShellExecute = $false
         $psi.EnvironmentVariables.Clear()
@@ -738,7 +738,7 @@ try {
         $proc = [System.Diagnostics.Process]::Start($psi)
         $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) { throw 'Release CLI compilation failed.' }
-        $builtExe = Join-Path $TargetDir 'release\omnisolo-release.exe'
+        $builtExe = Join-Path $TargetDir 'release\omni-release.exe'
         if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) { throw 'Compiled release CLI binary missing.' }
         Remove-Item -LiteralPath $LibDir -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -748,7 +748,7 @@ try {
         } else {
             $bootBinDir = Join-Path $BootDir 'bin'
             New-Item -ItemType Directory -Path $bootBinDir -Force | Out-Null
-            $bootExe = Join-Path $bootBinDir 'omnisolo-release.exe'
+            $bootExe = Join-Path $bootBinDir 'omni-release.exe'
             Move-Item -LiteralPath $builtExe -Destination $bootExe -Force
             $BinPath = $bootExe
         }
@@ -761,7 +761,7 @@ try {
     }
 
     if (-not $CliArgs -or $CliArgs.Count -eq 0) {
-        throw 'No omnisolo-release subcommand provided.'
+        throw 'No omni-release subcommand provided.'
     }
     $env:OMNISOLO_RELEASE_BIN = $BinPath
     & $BinPath @CliArgs
