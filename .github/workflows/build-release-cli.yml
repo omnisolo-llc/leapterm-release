@@ -70,22 +70,22 @@ jobs:
             runner: ubuntu-24.04
             oci_os: linux
             oci_arch: amd64
-            bin_name: omnisolo-release
+            bin_name: omni-release
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
             oci_os: linux
             oci_arch: arm64
-            bin_name: omnisolo-release
+            bin_name: omni-release
           - platform: darwin-arm64
             runner: xcode-27
             oci_os: darwin
             oci_arch: arm64
-            bin_name: omnisolo-release
+            bin_name: omni-release
           - platform: windows-x86_64
             runner: windows-2025
             oci_os: windows
             oci_arch: amd64
-            bin_name: omnisolo-release.exe
+            bin_name: omni-release.exe
     steps:
       - name: Reject debug mode
         run: |
@@ -270,12 +270,12 @@ jobs:
 
           export RUSTFLAGS="--remap-path-prefix=${REMAP_SRC}=/src --remap-path-prefix=${REMAP_CARGO}=/cargo --remap-path-prefix=${REMAP_RUSTUP}=/rustup -C strip=symbols"
           export CARGO_TERM_PROGRESS_WHEN=never
-          rustup run 1.95.0 cargo build --locked --release --bin omnisolo-release --manifest-path "$MANIFEST_ARG" >/dev/null 2>&1 || fail_stage "cargo_build"
+          rustup run 1.95.0 cargo build --locked --release --bin omni-release --manifest-path "$MANIFEST_ARG" >/dev/null 2>&1 || fail_stage "cargo_build"
 
           BUILT_BIN="$TARGET_DIR/release/${BIN_NAME}"
           [ -f "$BUILT_BIN" ] && [ ! -L "$BUILT_BIN" ] || fail_stage "binary_missing"
           ver_out="$("$BUILT_BIN" --version 2>/dev/null | tr -d '\r' || true)"
-          if [ "$ver_out" != "omnisolo-release ${INPUT_RELEASE_REF#v}" ]; then
+          if [ "$ver_out" != "omni-release ${INPUT_RELEASE_REF#v}" ]; then
             fail_stage "binary_version_mismatch"
           fi
 
@@ -398,7 +398,7 @@ jobs:
             if (!user || !token || /[\r\n\0]/.test(user) || /[\r\n\0]/.test(token)) fail('missing_oci_creds');
             if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(tag) || tag.includes('..')) fail('invalid_tag');
             if (!/^[a-z0-9_-]+$/.test(osArch) || !['linux-x86_64', 'linux-aarch64', 'darwin-arm64', 'windows-x86_64'].includes(osArch)) fail('invalid_platform');
-            if (!['omnisolo-release', 'omnisolo-release.exe'].includes(binName)) fail('invalid_bin_name');
+            if (!['omni-release', 'omni-release.exe'].includes(binName)) fail('invalid_bin_name');
 
             const epoch = Number(fs.readFileSync(path.join(stageDir, 'epoch'), 'utf8').trim());
             if (!Number.isSafeInteger(epoch) || epoch < 0) fail('invalid_epoch');
