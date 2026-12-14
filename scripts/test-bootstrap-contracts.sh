@@ -173,7 +173,7 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
             "is_private !== true",
             "release-source-approval",
             "github.repository == 'omnisolo-llc/leapterm-release'",
-            "rustup run 1.95.0 cargo build --locked --release --bin omnisolo-release",
+            "rustup run 1.95.0 cargo build --locked --release --bin omni-release",
             "OCI_LAYER_SHA256",
         ):
             if req not in bcli:
