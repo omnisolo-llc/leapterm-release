@@ -36,7 +36,7 @@ if env -i PATH="$PATH" \
   exit 1
 fi
 if env -i PATH="$PATH" \
-  RELEASE_LIB_BIN_URL="https://example.com/omnisolo-release.tar.gz" \
+  RELEASE_LIB_BIN_URL="https://example.com/omni-release.tar.gz" \
   bash "$BOOTSTRAP_SH" --no-source -- --version >/dev/null 2>&1; then
   echo "[bootstrap-contracts] ERROR: Expected bootstrap-release.sh to refuse RELEASE_LIB_BIN_URL without RELEASE_LIB_BIN_SHA256." >&2
   exit 1
@@ -399,7 +399,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (pop_tmp / "cli-bld-test123").mkdir(parents=True)
     (pop_tmp / "cli-bld-test123" / "secret.bin").write_bytes(b"secret-material" * 64)
     (pop_tmp / "omnisolo-cli-stage-linux-x86_64").mkdir(parents=True)
-    (pop_tmp / "omnisolo-cli-stage-linux-x86_64" / "omnisolo-release").write_bytes(b"binary-bytes")
+    (pop_tmp / "omnisolo-cli-stage-linux-x86_64" / "omni-release").write_bytes(b"binary-bytes")
     r_pop = subprocess.run(
         [bash_bin, "-c", scrub_script],
         env={**os.environ, "RUNNER_TEMP": str(pop_tmp), "MATRIX_PLATFORM": "linux-x86_64"},
@@ -451,10 +451,10 @@ if hasattr(os, "uname") and os.uname().sysname in ("Linux", "Darwin"):
         runner_tmp = pathlib.Path(tmp) / "rtmp"
         runner_tmp.mkdir(mode=0o700)
         os.chmod(runner_tmp, 0o700)
-        cache_dir = runner_tmp / "omnisolo-release-bin"
+        cache_dir = runner_tmp / "omni-release-bin"
         cache_dir.mkdir(mode=0o700)
         os.chmod(cache_dir, 0o700)
-        probe_bin = cache_dir / f"omnisolo-release-{pin_sha}-{cache_arch}"
+        probe_bin = cache_dir / f"omni-release-{pin_sha}-{cache_arch}"
         probe_bin.write_bytes(probe_bytes)
         os.chmod(probe_bin, 0o500)
         sidecar = cache_dir / f"{probe_bin.name}.sha256"
