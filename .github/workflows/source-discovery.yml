@@ -1,8 +1,7 @@
 name: Public source CI discovery
 
 on:
-  schedule:
-    - cron: '17 * * * *'
+  # Automatic scheduled discovery is disabled; trigger manually via `workflow_dispatch` when needed.
   workflow_dispatch:
 
 permissions:
@@ -14,7 +13,7 @@ concurrency:
 
 jobs:
   policy:
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && vars.SOURCE_CI_DISCOVERY_ENABLED == 'true'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.SOURCE_CI_DISCOVERY_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -29,7 +28,7 @@ jobs:
 
   discover:
     needs: policy
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && vars.SOURCE_CI_DISCOVERY_ENABLED == 'true'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.SOURCE_CI_DISCOVERY_ENABLED == 'true'
     environment: source-ci-discovery
     runs-on: ubuntu-24.04
     timeout-minutes: 30
