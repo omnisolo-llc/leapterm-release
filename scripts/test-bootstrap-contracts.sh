@@ -207,11 +207,18 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
                 errs.append(f"build-release-cli.yml invalid_platform predicate rejected matrix or accepted bad input (rc={res.returncode})")
 
     qa_yml = (tree_root / ".github" / "workflows" / "nightly-qa-longevity.yml").read_text(encoding="utf-8")
-    if re.search(r"^\s*schedule\s*:", qa_yml, re.MULTILINE) or re.search(r"^\s*-\s*cron\s*:", qa_yml, re.MULTILINE):
-        errs.append("nightly-qa-longevity.yml must not declare automatic schedule/cron triggers")
+    if not re.search(r"^\s*schedule\s*:", qa_yml, re.MULTILINE):
+        errs.append("nightly-qa-longevity.yml must declare an automatic schedule trigger")
+    cron_m = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", qa_yml)
+    if not cron_m:
+        errs.append("Expected 5-field cron expression in nightly-qa-longevity.yml")
+    else:
+        minute = int(cron_m.group(1))
+        if not (0 < minute < 60 and minute not in (15, 30)):
+            errs.append(f"Expected off-peak cron minute in nightly-qa-longevity.yml, got {minute}")
+    if "&& github.event_name == 'workflow_dispatch'" in qa_yml:
+        errs.append("nightly-qa-longevity.yml jobs must allow scheduled runs (not restrict to workflow_dispatch only)")
     for needle in (
-        "workflow_dispatch:",
-        "github.event_name == 'workflow_dispatch'",
         "runs-on: ubuntu-24.04",
         "environment: release-source-approval",
         "audit-runners --workflows .github/workflows --policy ci/standard-runner-policy.json",
@@ -238,11 +245,19 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
             errs.append(f"Retired Batch 1-5 script must not remain in public repo: {retired}")
 
     tf_yml = (tree_root / ".github" / "workflows" / "nightly-testflight.yml").read_text(encoding="utf-8")
-    if re.search(r"^\s*schedule\s*:", tf_yml, re.MULTILINE) or re.search(r"^\s*-\s*cron\s*:", tf_yml, re.MULTILINE):
-        errs.append("nightly-testflight.yml must not declare automatic schedule/cron triggers")
+    if not re.search(r"^\s*schedule\s*:", tf_yml, re.MULTILINE):
+        errs.append("nightly-testflight.yml must declare an automatic schedule trigger")
+    tf_cron = re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", tf_yml)
+    if not tf_cron:
+        errs.append("Expected 5-field cron expression in nightly-testflight.yml")
+    else:
+        minute = int(tf_cron.group(1))
+        if not (0 < minute < 60):
+            errs.append(f"Expected off-hour cron minute in nightly-testflight.yml, got {minute}")
+    if "&& github.event_name == 'workflow_dispatch'" in tf_yml:
+        errs.append("nightly-testflight.yml jobs must allow scheduled runs (not restrict to workflow_dispatch only)")
     for needle in (
-        "workflow_dispatch:",
-        "github.event_name == 'workflow_dispatch'",
+        "vars.NIGHTLY_SCHEDULE_DISABLED != 'true'",
         "environment: downloads",
         "environment: release-source-approval",
         "REQUIRE_SOURCE_CI_GATE: 'true'",
@@ -285,8 +300,10 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
 
     # Batch 5 publish-agent-repo.yml parity, OCI bootstrap (with arm64 SHA guard), and isolation checks
     par_yml = (tree_root / ".github" / "workflows" / "publish-agent-repo.yml").read_text(encoding="utf-8")
-    if re.search(r"^\s*schedule\s*:", par_yml, re.MULTILINE) or re.search(r"^\s*-\s*cron\s*:", par_yml, re.MULTILINE):
-        errs.append("publish-agent-repo.yml must not declare automatic schedule/cron triggers")
+    if not re.search(r"^\s*schedule\s*:", par_yml, re.MULTILINE) or not re.search(r"cron:\s*'(\d+)\s+([0-9,*/-]+)\s+\*\s+\*\s+\*'", par_yml):
+        errs.append("publish-agent-repo.yml must declare an automatic nightly schedule/cron trigger")
+    if "&& github.event_name == 'workflow_dispatch'" in par_yml:
+        errs.append("publish-agent-repo.yml resolve job must allow scheduled runs (not restrict to workflow_dispatch only)")
     par_calls = re.findall(r"bash scripts/bootstrap-release\.sh -- checkout \\\n\s+--allow-submodules true\b", par_yml)
     if len(par_calls) != 3:
         errs.append(f"publish-agent-repo.yml expected 3 '--allow-submodules true' checkout calls, found {len(par_calls)}")
@@ -294,8 +311,6 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
         if par_yml.count(f"{k}:") < 5:
             errs.append(f"publish-agent-repo.yml missing {k} env forwarding across all 5 bootstrap steps")
     for needle in (
-        "workflow_dispatch:",
-        "github.event_name == 'workflow_dispatch'",
         "environment: downloads",
         "environment: package-signing",
         "scripts/bootstrap-release.sh -- checkout",
@@ -318,10 +333,10 @@ def audit_tree(tree_root: pathlib.Path) -> list[str]:
     sd_path = tree_root / ".github" / "workflows" / "source-discovery.yml"
     if sd_path.exists():
         sd_yml = sd_path.read_text(encoding="utf-8")
-        if re.search(r"^\s*schedule\s*:", sd_yml, re.MULTILINE) or re.search(r"^\s*-\s*cron\s*:", sd_yml, re.MULTILINE):
-            errs.append("source-discovery.yml must not declare automatic schedule/cron triggers")
-        if "github.event_name == 'workflow_dispatch'" not in sd_yml:
-            errs.append("source-discovery.yml must require github.event_name == 'workflow_dispatch'")
+        if not re.search(r"^\s*schedule\s*:", sd_yml, re.MULTILINE) or not re.search(r"cron:\s*'(\d+)\s+\*\s+\*\s+\*\s+\*'", sd_yml):
+            errs.append("source-discovery.yml must declare an automatic schedule/cron trigger")
+        if "&& github.event_name == 'workflow_dispatch'" in sd_yml:
+            errs.append("source-discovery.yml jobs must allow scheduled runs (not restrict to workflow_dispatch only)")
 
     # --no-source / -NoSource must scrub SSH credentials and SOURCE_REPO while preserving
     # SOURCE_REPOSITORY (gated downstream by release.toml target pass_env allowlists).
@@ -519,16 +534,17 @@ mutations = [
     ("build-release-cli.yml", "private Docker Hub slug leaked", lambda s: s + "\n# omni" + "solo/private\n"),
     ("tag-flow.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "")),
     ("nightly-qa-longevity.yml", "dispatch timeout-minutes lowered below 25", lambda s: s.replace("timeout-minutes: 25", "timeout-minutes: 20")),
-    ("nightly-qa-longevity.yml", "automatic schedule trigger added", lambda s: s.replace("workflow_dispatch:", "schedule:\n    - cron: '29 2 * * *'\n  workflow_dispatch:", 1)),
-    ("nightly-testflight.yml", "automatic schedule trigger added", lambda s: s.replace("workflow_dispatch:", "schedule:\n    - cron: '43 4,16 * * *'\n  workflow_dispatch:", 1)),
+    ("nightly-qa-longevity.yml", "automatic schedule trigger removed", lambda s: re.sub(r"(?m)^\s*schedule:\n(?:\s*#[^\n]*\n)*\s*-\s*cron:[^\n]*\n", "", s, count=1)),
+    ("nightly-testflight.yml", "automatic schedule trigger removed", lambda s: re.sub(r"(?m)^\s*schedule:\n(?:\s*#[^\n]*\n)*\s*-\s*cron:[^\n]*\n", "", s, count=1)),
+    ("nightly-testflight.yml", "policy job restricted to workflow_dispatch only", lambda s: s.replace("github.ref == 'refs/heads/main'", "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'", 1)),
     ("promote-release.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "", 1)),
     ("promote-release.yml", "private release script path leaked", lambda s: s + "\n# scripts" + "/release/secret.mjs\n"),
     ("publish-agent-repo.yml", "--allow-submodules true removed", lambda s: s.replace("--allow-submodules true", "", 1)),
-    ("publish-agent-repo.yml", "automatic schedule trigger added", lambda s: s.replace("workflow_dispatch:", "schedule:\n    - cron: '23 6 * * *'\n  workflow_dispatch:", 1)),
+    ("publish-agent-repo.yml", "automatic schedule trigger removed", lambda s: re.sub(r"(?m)^\s*schedule:\n(?:\s*#[^\n]*\n)*\s*-\s*cron:[^\n]*\n", "", s, count=1)),
     ("publish-agent-repo.yml", "arm64 SHA guard removed", lambda s: s.replace("RELEASE_LIB_BIN_SHA256_ARM64", "RELEASE_LIB_BIN_SHA256")),
     ("publish-agent-repo.yml", "retired publish-agent-repo.mjs referenced", lambda s: s + "\n# ci/publish-agent-repo.mjs\n"),
     ("publish-agent-repo.yml", "private release script path leaked", lambda s: s + "\n# scripts" + "/release/secret.mjs\n"),
-    ("source-discovery.yml", "automatic schedule trigger added", lambda s: s.replace("workflow_dispatch:", "schedule:\n    - cron: '17 * * * *'\n  workflow_dispatch:", 1)),
+    ("source-discovery.yml", "automatic schedule trigger removed", lambda s: re.sub(r"(?m)^\s*schedule:\n(?:\s*#[^\n]*\n)*\s*-\s*cron:[^\n]*\n", "", s, count=1)),
 ]
 for wf_name, desc, mutator in mutations:
     with tempfile.TemporaryDirectory() as tmp:

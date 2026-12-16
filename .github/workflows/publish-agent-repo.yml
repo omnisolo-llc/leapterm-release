@@ -1,8 +1,8 @@
 name: Publish Leap Agent Linux APT/RPM Repository
 
 on:
-  # Automatic scheduled runs against latest `main` are disabled; trigger manually
-  # via `workflow_dispatch` when ready.
+  schedule:
+    - cron: '23 6 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -35,7 +35,7 @@ permissions:
 jobs:
   resolve:
     name: Resolve leap-agent release inputs
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
     environment: downloads
     runs-on: ubuntu-24.04
     timeout-minutes: 25
