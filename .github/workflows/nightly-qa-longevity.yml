@@ -1,8 +1,9 @@
 name: Nightly QA & Longevity Verification
 
 on:
-  # Automatic scheduled runs against latest `main` are disabled; trigger manually
-  # via `workflow_dispatch` when ready.
+  schedule:
+    # Daily off-peak UTC window avoiding :00/:15/:30 cron congestion and release waves (02:29 UTC)
+    - cron: '29 2 * * *'
   workflow_dispatch:
     inputs:
       verify_target:
@@ -43,7 +44,7 @@ concurrency:
 jobs:
   policy:
     name: policy
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -61,7 +62,7 @@ jobs:
   public_qa_longevity:
     name: Public Boundary QA & Contract Longevity
     needs: policy
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -94,7 +95,7 @@ jobs:
   dispatch_nightly_qa:
     name: Dispatch Source CI Matrix & Build-Only Multi-Platform Verification
     needs: [policy, public_qa_longevity]
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: release-source-approval
     timeout-minutes: 25

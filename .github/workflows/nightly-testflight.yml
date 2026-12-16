@@ -2,13 +2,14 @@ name: Nightly & Twice-Daily Release
 
 # SECURITY: Production GitHub Environments (`downloads`, `release-source-approval`,
 # `package-signing`, `public-release`, and `app-store`) MUST enforce `main`-only
-# deployment branches AND Required Reviewers. Automatic schedule triggers are
-# disabled (`NIGHTLY_SCHEDULE_DISABLED=true` defense-in-depth); trigger releases
-# manually via `workflow_dispatch` with an explicit `source_sha` when ready.
+# deployment branches AND Required Reviewers. Enabling Required Reviewers ensures
+# scheduled runs pause for human approval before accessing signing keys or publishing.
+# Set repository variable `NIGHTLY_SCHEDULE_DISABLED=true` to halt scheduled runs.
 
 on:
-  # Automatic scheduled runs against latest `main` are disabled; trigger manually
-  # via `workflow_dispatch` with an explicit `source_sha` when ready.
+  schedule:
+    # Twice a day off busy top-of-hour / :15-:30 congestion windows (04:43 UTC and 16:43 UTC)
+    - cron: '43 4,16 * * *'
   workflow_dispatch:
     inputs:
       target:
@@ -42,7 +43,7 @@ concurrency:
 jobs:
   policy:
     name: Enforce standard-runner policy
-    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -62,7 +63,7 @@ jobs:
   resolve_nightly:
     name: Resolve nightly source & CI gate
     needs: policy
-    if: ${{ !cancelled() && needs.policy.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    if: ${{ !cancelled() && needs.policy.result == 'success' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.NIGHTLY_SCHEDULE_DISABLED != 'true') }}
     runs-on: ubuntu-24.04
     environment: downloads
     permissions:
