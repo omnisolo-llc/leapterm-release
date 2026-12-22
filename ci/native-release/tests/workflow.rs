@@ -253,6 +253,10 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
             assert!(!condition.contains("needs.publish.result"));
             assert!(condition.contains("!inputs.build_only"));
             assert!(condition.contains("!cancelled()"));
+        } else if matches!(name, "windows_native_checks" | "macos_native_checks") {
+            assert!(condition.contains("inputs.build_only && inputs.run_test"));
+            assert!(condition.contains("!inputs.preview_windows_self_sign"));
+            assert!(!condition.contains("inputs.release_route"));
         } else if ![
             "release_source_approval",
             "resolve",
@@ -314,7 +318,9 @@ fn every_public_workflow_uses_native_launch_and_contracts_without_legacy_runtime
             "resolve"
         } else if name == "windows_sdk" {
             "windows-sdk"
-        } else if TRACK_JOBS.iter().any(|(track, _)| *track == name) {
+        } else if TRACK_JOBS.iter().any(|(track, _)| *track == name)
+            || matches!(name, "windows_native_checks" | "macos_native_checks")
+        {
             "verify-build"
         } else if name == "option1_signatures" {
             "sign-public-candidates"
@@ -390,6 +396,11 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
             "windows_track",
             vec!["resolve", "windows_sdk", "launcher_contracts"],
         ),
+        (
+            "windows_native_checks",
+            vec!["resolve", "windows_sdk", "launcher_contracts"],
+        ),
+        ("macos_native_checks", vec!["resolve", "launcher_contracts"]),
         ("macos_track", vec!["resolve", "launcher_contracts"]),
         ("android_track", vec!["resolve", "launcher_contracts"]),
         ("web_track", vec!["resolve", "launcher_contracts"]),
@@ -518,7 +529,10 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 && condition.contains("github.ref == 'refs/heads/main'"),
             "{name}"
         );
-        if ![
+        if matches!(name, "windows_native_checks" | "macos_native_checks") {
+            assert!(condition.contains("inputs.build_only && inputs.run_test"));
+            assert!(condition.contains("needs.launcher_contracts.result == 'success'"));
+        } else if ![
             "launcher_contracts",
             "linux_track",
             "windows_track",
@@ -1741,6 +1755,55 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
         assert!(
             !cleaned.contains_key(forbidden),
             "clean_environment must strip {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn desktop_verification_runs_two_required_jobs_without_signing_or_preview_secrets() {
+    let release = workflow("release");
+    for os in ["windows", "macos"] {
+        let track = &release["jobs"][format!("{os}_track")];
+        let checks = &release["jobs"][format!("{os}_native_checks")];
+        assert_eq!(track["runs-on"], checks["runs-on"]);
+        assert_eq!(track["permissions"], checks["permissions"]);
+        assert_eq!(track["environment"], checks["environment"]);
+        assert_eq!(needs(track), needs(checks));
+        let guard = "inputs.build_only && inputs.run_test && !inputs.preview_windows_self_sign";
+        let eligible = track["if"].as_str().unwrap()
+            .replace("!cancelled() && ", &format!("!cancelled() && {guard} && "))
+            .replace("(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))", "needs.launcher_contracts.result == 'success'");
+        assert_eq!(checks["if"].as_str(), Some(eligible.as_str()));
+        assert_eq!(
+            task(track)["env"]["LEAP_DESKTOP_CHECK"],
+            format!("${{{{ {guard} && 'package' || 'full' }}}}")
+        );
+        assert_eq!(task(checks)["env"]["LEAP_DESKTOP_CHECK"], "native");
+        for job in [track, checks] {
+            let build = task(job);
+            assert!(job["continue-on-error"].is_null());
+            assert!(build["continue-on-error"].is_null());
+            assert_eq!(build["run"], "bash ci/native-release/run.sh verify-build");
+            assert_eq!(build["env"]["RELEASE_TARGET"], os);
+            assert_eq!(
+                build["env"]["RESOLVED_SOURCE_SHA"],
+                "${{ needs.resolve.outputs.source_sha }}"
+            );
+        }
+        for key in [
+            "SIGNING_CONFIG",
+            "APPLE_CONFIG",
+            "WINDOWS_PREVIEW_OUTPUT_DIR",
+        ] {
+            assert!(task(checks)["env"][key].is_null());
+        }
+        let diagnostics = steps(checks)
+            .iter()
+            .find(|s| s["env"]["RELEASE_ARTIFACT_KIND"] == "diagnostics")
+            .unwrap();
+        assert_eq!(
+            diagnostics["env"]["RELEASE_ARTIFACT_SCOPE"],
+            format!("verify-{os}-native")
         );
     }
 }

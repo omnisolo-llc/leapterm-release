@@ -12,6 +12,7 @@ pub mod pre_release_ci;
 pub mod prerequisites;
 pub mod process;
 pub mod publication_candidates;
+pub mod release_pages;
 pub mod retained_artifacts;
 pub mod runner_policy;
 pub mod source;

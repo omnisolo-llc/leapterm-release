@@ -157,35 +157,21 @@ impl GitHubAssetClient {
     fn list_matching_releases(&self, env: &Environment, work: &Path) -> Result<Vec<u64>> {
         self.require_private(env, work)?;
         let tag = self.candidate_tag();
-        let mut found = Vec::new();
-        let mut seen = BTreeSet::new();
-        for page in 1..=20 {
-            let (status, val) =
-                self.get_json(env, work, &format!("/releases?per_page=100&page={page}"))?;
-            if status != 200 {
-                return Err("Failed listing private candidate releases");
-            }
-            let rows = val
-                .as_array()
-                .filter(|r| r.len() <= 100)
-                .ok_or("Invalid private release list")?;
-            for row in rows {
-                let id = row["id"]
-                    .as_u64()
-                    .filter(|v| *v > 0)
-                    .ok_or("Invalid release id")?;
-                if !seen.insert(id) {
-                    return Err("Duplicate release pagination id");
+        crate::release_pages::matching_ids(
+            |page| {
+                let (status, val) =
+                    self.get_json(env, work, &format!("/releases?per_page=100&page={page}"))?;
+                if status != 200 {
+                    return Err("Failed listing private candidate releases");
                 }
-                if row["tag_name"].as_str() == Some(tag.as_str()) {
-                    found.push(self.validate_release(row)?);
-                }
-            }
-            if rows.len() < 100 {
-                return Ok(found);
-            }
-        }
-        Err("Private candidate release pagination exceeded")
+                Ok(val)
+            },
+            |row| {
+                (row["tag_name"].as_str() == Some(tag.as_str()))
+                    .then(|| self.validate_release(row))
+                    .transpose()
+            },
+        )
     }
 
     fn is_live_github(&self) -> bool {

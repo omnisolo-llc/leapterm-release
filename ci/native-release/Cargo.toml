@@ -49,3 +49,7 @@ opt-level = 2
 opt-level = 0
 debug = false
 codegen-units = 256
+
+[[example]]
+name = "release-pages-e2e"
+path = "tests/fixtures/release_pages.rs"

@@ -216,6 +216,63 @@ fn validate_provider_public_key(env: &Environment) -> Result<()> {
     Ok(())
 }
 
+fn desktop_check<'a>(
+    env: &'a Environment,
+    command: &str,
+    request: &Request,
+) -> Result<Option<&'a str>> {
+    match env.get("LEAP_DESKTOP_CHECK").map(String::as_str) {
+        None | Some("full") => Ok(None),
+        Some(check @ ("package" | "native"))
+            if command == "verify-build"
+                && request.build_only
+                && request.run_test
+                && !request.preview_windows_self_sign
+                && matches!(required(env, "RELEASE_TARGET")?, "windows" | "macos") =>
+        {
+            Ok(Some(check))
+        }
+        _ => Err("Invalid desktop verification job"),
+    }
+}
+
+#[test]
+fn desktop_jobs_require_unsigned_verification_with_tests() {
+    let mut env = Environment::new();
+    let mut request = Request::parse(
+        &serde_json::json!({
+            "source_sha": "a".repeat(40), "build_number": "42",
+            "build_only": true, "run_test": true,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for target in ["windows", "macos"] {
+        env.insert("RELEASE_TARGET".into(), target.into());
+        for job in ["package", "native"] {
+            env.insert("LEAP_DESKTOP_CHECK".into(), job.into());
+            assert_eq!(
+                desktop_check(&env, "verify-build", &request).unwrap(),
+                Some(job)
+            );
+            assert!(desktop_check(&env, "run", &request).is_err());
+        }
+    }
+    request.build_only = false;
+    assert!(desktop_check(&env, "verify-build", &request).is_err());
+    request.build_only = true;
+    request.preview_windows_self_sign = true;
+    assert!(desktop_check(&env, "verify-build", &request).is_err());
+    request.preview_windows_self_sign = false;
+    request.run_test = false;
+    assert!(desktop_check(&env, "verify-build", &request).is_err());
+    request.run_test = true;
+    env.insert("RELEASE_TARGET".into(), "ios".into());
+    assert!(desktop_check(&env, "verify-build", &request).is_err());
+    env.insert("LEAP_DESKTOP_CHECK".into(), "full".into());
+    assert_eq!(desktop_check(&env, "verify-build", &request).unwrap(), None);
+}
+
 pub fn validate_configuration(env: &Environment, command: &str) -> Result<Request> {
     if command == "agent-run"
         || (command == "retain-artifacts"
@@ -240,6 +297,7 @@ pub fn validate_configuration(env: &Environment, command: &str) -> Result<Reques
     }
     let mut request = Request::parse(required(env, "RELEASE_REQUEST")?)?;
     request.validate_target(target)?;
+    desktop_check(env, command, &request)?;
     if command == "verify-ios" && (!request.build_only || request.ios_action != "skip") {
         return Err("verify-ios requires unsigned build-only request");
     }
@@ -1416,6 +1474,10 @@ fn build_native_stage(
     }
     let (arguments, timeout) = match &stage {
         NativeStage::Release(request, command) => {
+            task.remove("LEAP_DESKTOP_CHECK");
+            if let Some(check) = desktop_check(env, command, request)? {
+                task.insert("LEAP_DESKTOP_CHECK".into(), check.to_owned());
+            }
             task.insert("RELEASE_REQUEST".into(), request.normalized()?);
             task.remove("WINDOWS_PREVIEW_OUTPUT_DIR");
             task.remove("LEAP_VERIFIED_PRE_RELEASE_CI");
