@@ -199,6 +199,12 @@ pub fn storage_environment(
     ] {
         safe.insert(name.into(), required(env, name)?.into());
     }
+    if let Some(cache_cfg) = env
+        .get("BUILD_CACHE_STORAGE_CONFIG")
+        .filter(|value| !value.trim().is_empty())
+    {
+        safe.insert("BUILD_CACHE_STORAGE_CONFIG".into(), cache_cfg.clone());
+    }
     safe.insert("PUBLIC_BUILDER_SHA".into(), env["GITHUB_SHA"].clone());
     safe.insert(
         "LEAP_RELEASE_SOURCE_ROOT".into(),

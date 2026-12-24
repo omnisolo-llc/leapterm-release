@@ -204,6 +204,7 @@ jobs:
           SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
           SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
       - name: Retain encrypted diagnostics privately
         if: ${{ always() }}
@@ -356,8 +357,8 @@ jobs:
 
   linux_track:
     name: Linux track (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, launcher_contracts]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (inputs.verify_target == 'all' || inputs.verify_target == 'fast' || inputs.verify_target == 'linux') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'fast' || inputs.verify_target == 'linux') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -410,6 +411,7 @@ jobs:
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
           BUILD_CONFIG: ${{ !inputs.build_only && secrets.BUILD_CONFIG || '{}' }}
           STORAGE_CONFIG: ${{ !inputs.build_only && secrets.STORAGE_CONFIG || '' }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
       - name: Retain encrypted diagnostics privately
         if: ${{ always() }}
@@ -432,8 +434,8 @@ jobs:
 
   windows_native_checks:
     name: Windows native checks (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, windows_sdk, launcher_contracts]
-    if: ${{ !cancelled() && inputs.build_only && inputs.run_test && !inputs.preview_windows_self_sign && needs.resolve.result == 'success' && needs.windows_sdk.result == 'success' && needs.launcher_contracts.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'windows') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve, windows_sdk]
+    if: ${{ !cancelled() && inputs.run_test && !inputs.preview_windows_self_sign && needs.resolve.result == 'success' && needs.windows_sdk.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'windows') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -470,6 +472,7 @@ jobs:
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
           BUILD_CONFIG: '{}'
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
       - name: Retain encrypted diagnostics privately
         if: ${{ always() }}
         run: bash ci/native-release/run.sh retain-artifacts
@@ -491,8 +494,8 @@ jobs:
 
   windows_track:
     name: Windows track (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, windows_sdk, launcher_contracts]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.windows_sdk.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'windows') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve, windows_sdk]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.windows_sdk.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'windows') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -533,7 +536,7 @@ jobs:
         id: public_candidates
         run: bash ci/native-release/run.sh verify-build
         env:
-          LEAP_DESKTOP_CHECK: ${{ inputs.build_only && inputs.run_test && !inputs.preview_windows_self_sign && 'package' || 'full' }}
+          LEAP_DESKTOP_CHECK: ${{ inputs.run_test && !inputs.preview_windows_self_sign && 'package' || 'full' }}
           RELEASE_TARGET: windows
           LEAPTERM_WINDOWS_SDK_MANIFEST_SHA256: ${{ needs.windows_sdk.outputs.manifest_sha256 }}
           LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
@@ -554,6 +557,7 @@ jobs:
           SIGNING_CONFIG: ${{ !inputs.build_only && secrets.WINDOWS_SIGNING_CONFIG || '' }}
           LEAP_WINDOWS_ARTIFACT_SIGNING_DLIB: ${{ !inputs.build_only && format('{0}/artifact-signing/package/bin/x64/Azure.CodeSigning.Dlib.dll', runner.temp) || '' }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           WINDOWS_PREVIEW_OUTPUT_DIR: ${{ inputs.preview_windows_self_sign && format('{0}/windows-preview', runner.temp) || '' }}
           LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
       - name: Retain recipient-encrypted Windows evaluation privately
@@ -595,8 +599,8 @@ jobs:
 
   macos_native_checks:
     name: macOS native checks (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, launcher_contracts]
-    if: ${{ !cancelled() && inputs.build_only && inputs.run_test && !inputs.preview_windows_self_sign && needs.resolve.result == 'success' && needs.launcher_contracts.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'macos') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve]
+    if: ${{ !cancelled() && inputs.run_test && !inputs.preview_windows_self_sign && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'macos') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -630,6 +634,8 @@ jobs:
           SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
           BUILD_CONFIG: '{}'
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
       - name: Retain encrypted diagnostics privately
         if: ${{ always() }}
         run: bash ci/native-release/run.sh retain-artifacts
@@ -651,8 +657,8 @@ jobs:
 
   macos_track:
     name: macOS track (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, launcher_contracts]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'macos') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'macos') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -675,7 +681,7 @@ jobs:
         id: public_candidates
         run: bash ci/native-release/run.sh verify-build
         env:
-          LEAP_DESKTOP_CHECK: ${{ inputs.build_only && inputs.run_test && !inputs.preview_windows_self_sign && 'package' || 'full' }}
+          LEAP_DESKTOP_CHECK: ${{ inputs.run_test && !inputs.preview_windows_self_sign && 'package' || 'full' }}
           RELEASE_TARGET: macos
           LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
           LEAP_WINDOWS_SUITE_PUBLISHER_KEY_BASE64: ${{ vars.LEAP_WINDOWS_SUITE_PUBLISHER_KEY_BASE64 }}
@@ -695,6 +701,7 @@ jobs:
           SIGNING_CONFIG: ${{ !inputs.build_only && secrets.MACOS_SIGNING_CONFIG || '' }}
           APPLE_CONFIG: ${{ !inputs.build_only && secrets.APPLE_CONFIG || '' }}
           STORAGE_CONFIG: ${{ !inputs.build_only && secrets.STORAGE_CONFIG || '' }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
       - name: Retain encrypted diagnostics privately
         if: ${{ always() }}
@@ -717,8 +724,8 @@ jobs:
 
   android_track:
     name: Android track (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, launcher_contracts]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (inputs.verify_target == 'all' || inputs.verify_target == 'fast' || inputs.verify_target == 'android') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'fast' || inputs.verify_target == 'android') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -768,6 +775,7 @@ jobs:
           BUILD_CONFIG: ${{ !inputs.build_only && secrets.BUILD_CONFIG || '{}' }}
           SIGNING_CONFIG: ${{ !inputs.build_only && secrets.ANDROID_SIGNING_CONFIG || '' }}
           STORAGE_CONFIG: ${{ !inputs.build_only && secrets.STORAGE_CONFIG || '' }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
           LEAP_PUBLIC_ANDROID_NDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/android-ndk
       - name: Retain encrypted diagnostics privately
@@ -791,8 +799,8 @@ jobs:
 
   web_track:
     name: Web track (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, launcher_contracts]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (inputs.verify_target == 'all' || inputs.verify_target == 'fast' || inputs.verify_target == 'web') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'fast' || inputs.verify_target == 'web') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -837,6 +845,7 @@ jobs:
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
           BUILD_CONFIG: ${{ !inputs.build_only && secrets.BUILD_CONFIG || '{}' }}
           STORAGE_CONFIG: ${{ !inputs.build_only && secrets.STORAGE_CONFIG || '' }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
           LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/playwright-chromium
       - name: Retain encrypted diagnostics privately
@@ -860,8 +869,8 @@ jobs:
 
   ios_track:
     name: iOS track (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, launcher_contracts]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'ios') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    needs: [resolve]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'ios') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     environment: downloads
     permissions:
       contents: read
@@ -903,6 +912,7 @@ jobs:
           SIGNING_CONFIG: ${{ !inputs.build_only && secrets.IOS_SIGNING_CONFIG || '' }}
           APPLE_CONFIG: ${{ !inputs.build_only && secrets.APPLE_CONFIG || '' }}
           STORAGE_CONFIG: ${{ !inputs.build_only && secrets.STORAGE_CONFIG || '' }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
           LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
       - name: Retain encrypted diagnostics privately
         if: ${{ always() }}
@@ -1983,8 +1993,8 @@ jobs:
 
   option1_signatures:
     name: Sign exact verified public candidate bytes
-    needs: [resolve, linux_track, windows_track, macos_track, android_track, web_track, ios_track]
-    if: ${{ !failure() && !cancelled() && !inputs.build_only && inputs.release_route == 'option1' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && inputs.verify_target != 'ios' && (needs.windows_track.result == 'success' || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')) }}
+    needs: [resolve, launcher_contracts, linux_track, windows_track, windows_native_checks, macos_track, macos_native_checks, android_track, web_track, ios_track]
+    if: ${{ !failure() && !cancelled() && !inputs.build_only && inputs.release_route == 'option1' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && inputs.verify_target != 'ios' && (needs.windows_track.result == 'success' || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')) && (needs.windows_native_checks.result == 'success' || (needs.windows_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.macos_native_checks.result == 'success' || (needs.macos_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) }}
     environment: package-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -2044,13 +2054,14 @@ jobs:
 
   publish:
     name: Publish release (${{ needs.resolve.outputs.workflow_id }})
-    if: ${{ !failure() && !cancelled() && !inputs.build_only && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.option1_signatures.result == 'success' && inputs.release_route == 'option1' }}
-    needs: [resolve, linux_track, windows_track, macos_track, android_track, web_track, ios_track, option1_signatures]
+    if: ${{ !failure() && !cancelled() && !inputs.build_only && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (needs.windows_native_checks.result == 'success' || (needs.windows_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.macos_native_checks.result == 'success' || (needs.macos_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) && needs.option1_signatures.result == 'success' && inputs.release_route == 'option1' }}
+    needs: [resolve, launcher_contracts, linux_track, windows_track, windows_native_checks, macos_track, macos_native_checks, android_track, web_track, ios_track, option1_signatures]
     environment: public-release
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2202,13 +2213,14 @@ jobs:
 
   promote_ios_partial:
     name: Promote verified iOS candidate to TestFlight Internal (${{ needs.resolve.outputs.workflow_id }})
-    needs: [resolve, ios_track]
-    if: ${{ !cancelled() && !inputs.build_only && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && inputs.release_route == 'option1' && inputs.auto_promote && inputs.ios_action != 'skip' && needs.resolve.result == 'success' && needs.ios_track.result == 'success' }}
+    needs: [resolve, launcher_contracts, ios_track]
+    if: ${{ !cancelled() && !inputs.build_only && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && inputs.release_route == 'option1' && inputs.auto_promote && inputs.ios_action != 'skip' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && needs.ios_track.result == 'success' }}
     environment: app-store
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

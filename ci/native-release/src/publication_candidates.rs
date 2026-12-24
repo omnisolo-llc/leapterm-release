@@ -77,6 +77,7 @@ pub fn verification_environment(env: &Environment) -> Environment {
         "SIGNING_CONFIG",
         "APPLE_CONFIG",
         "STORAGE_CONFIG",
+        "BUILD_CACHE_STORAGE_CONFIG",
         "DIAGNOSTICS_PUBLIC_KEY",
         "RUNNER_TEMP",
         "GITHUB_ACTIONS",

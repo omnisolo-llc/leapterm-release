@@ -136,7 +136,7 @@ jobs:
           RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
           RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
           RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
-          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
@@ -670,7 +670,7 @@ jobs:
           RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
           RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
           RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
-          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
@@ -798,7 +798,7 @@ jobs:
           RELEASE_LIB_BIN_SHA256: ${{ vars.RELEASE_LIB_BIN_SHA256 }}
           RELEASE_LIB_BIN_REQUIRED: ${{ vars.RELEASE_LIB_BIN_REQUIRED }}
           RELEASE_LIB_BIN_TOKEN: ${{ secrets.RELEASE_LIB_BIN_TOKEN }}
-          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO || secrets.SOURCE_REPOSITORY }}
           SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH || 'main' }}
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}

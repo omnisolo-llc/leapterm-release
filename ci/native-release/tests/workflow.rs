@@ -52,9 +52,12 @@ fn option1_publication_keeps_the_test_matrix_decoupled_and_requires_native_publi
         needs(publish),
         BTreeSet::from([
             "resolve",
+            "launcher_contracts",
             "linux_track",
             "windows_track",
+            "windows_native_checks",
             "macos_track",
+            "macos_native_checks",
             "android_track",
             "web_track",
             "ios_track",
@@ -102,9 +105,12 @@ fn option1_publication_keeps_the_test_matrix_decoupled_and_requires_native_publi
         needs(signing),
         BTreeSet::from([
             "resolve",
+            "launcher_contracts",
             "linux_track",
             "windows_track",
+            "windows_native_checks",
             "macos_track",
+            "macos_native_checks",
             "android_track",
             "web_track",
             "ios_track",
@@ -224,9 +230,12 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                 needs(job),
                 BTreeSet::from([
                     "resolve",
+                    "launcher_contracts",
                     "linux_track",
                     "windows_track",
+                    "windows_native_checks",
                     "macos_track",
+                    "macos_native_checks",
                     "android_track",
                     "web_track",
                     "ios_track",
@@ -239,9 +248,12 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                 needs(job),
                 BTreeSet::from([
                     "resolve",
+                    "launcher_contracts",
                     "linux_track",
                     "windows_track",
+                    "windows_native_checks",
                     "macos_track",
+                    "macos_native_checks",
                     "android_track",
                     "web_track",
                     "ios_track",
@@ -254,8 +266,9 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
             assert!(condition.contains("!inputs.build_only"));
             assert!(condition.contains("!cancelled()"));
         } else if matches!(name, "windows_native_checks" | "macos_native_checks") {
-            assert!(condition.contains("inputs.build_only && inputs.run_test"));
+            assert!(condition.contains("inputs.run_test"));
             assert!(condition.contains("!inputs.preview_windows_self_sign"));
+            assert!(!condition.contains("inputs.build_only"));
             assert!(!condition.contains("inputs.release_route"));
         } else if ![
             "release_source_approval",
@@ -391,20 +404,14 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
         ("launcher_contracts", vec!["resolve"]),
         ("windows_sdk", vec!["resolve"]),
         ("integration", vec!["resolve", "windows_sdk"]),
-        ("linux_track", vec!["resolve", "launcher_contracts"]),
-        (
-            "windows_track",
-            vec!["resolve", "windows_sdk", "launcher_contracts"],
-        ),
-        (
-            "windows_native_checks",
-            vec!["resolve", "windows_sdk", "launcher_contracts"],
-        ),
-        ("macos_native_checks", vec!["resolve", "launcher_contracts"]),
-        ("macos_track", vec!["resolve", "launcher_contracts"]),
-        ("android_track", vec!["resolve", "launcher_contracts"]),
-        ("web_track", vec!["resolve", "launcher_contracts"]),
-        ("ios_track", vec!["resolve", "launcher_contracts"]),
+        ("linux_track", vec!["resolve"]),
+        ("windows_track", vec!["resolve", "windows_sdk"]),
+        ("windows_native_checks", vec!["resolve", "windows_sdk"]),
+        ("macos_native_checks", vec!["resolve"]),
+        ("macos_track", vec!["resolve"]),
+        ("android_track", vec!["resolve"]),
+        ("web_track", vec!["resolve"]),
+        ("ios_track", vec!["resolve"]),
         ("validate", vec!["resolve", "integration"]),
         ("downloads", vec!["resolve", "validate"]),
         (
@@ -496,9 +503,12 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
             "publish",
             vec![
                 "resolve",
+                "launcher_contracts",
                 "linux_track",
                 "windows_track",
+                "windows_native_checks",
                 "macos_track",
+                "macos_native_checks",
                 "android_track",
                 "web_track",
                 "ios_track",
@@ -509,15 +519,21 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
             "option1_signatures",
             vec![
                 "resolve",
+                "launcher_contracts",
                 "linux_track",
                 "windows_track",
+                "windows_native_checks",
                 "macos_track",
+                "macos_native_checks",
                 "android_track",
                 "web_track",
                 "ios_track",
             ],
         ),
-        ("promote_ios_partial", vec!["resolve", "ios_track"]),
+        (
+            "promote_ios_partial",
+            vec!["resolve", "launcher_contracts", "ios_track"],
+        ),
     ];
     assert_eq!(jobs.as_mapping().unwrap().len(), edges.len());
     for (name, parents) in edges {
@@ -530,8 +546,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
             "{name}"
         );
         if matches!(name, "windows_native_checks" | "macos_native_checks") {
-            assert!(condition.contains("inputs.build_only && inputs.run_test"));
-            assert!(condition.contains("needs.launcher_contracts.result == 'success'"));
+            assert!(condition.contains("inputs.run_test && !inputs.preview_windows_self_sign"));
+            assert!(!condition.contains("inputs.build_only"));
         } else if ![
             "launcher_contracts",
             "linux_track",
@@ -552,9 +568,19 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
     assert!(signing_if.contains("!failure()"));
     assert!(signing_if.contains("!cancelled()"));
     assert!(signing_if.contains("needs.windows_track.result == 'success'"));
+    assert!(signing_if.contains("needs.windows_native_checks.result == 'success'"));
+    assert!(signing_if.contains("needs.macos_native_checks.result == 'success'"));
+    assert!(signing_if.contains(
+        "(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))"
+    ));
     let publish = jobs["publish"]["if"].as_str().unwrap();
     assert!(publish.contains("needs.resolve.result == 'success'"));
     assert!(publish.contains("needs.option1_signatures.result == 'success'"));
+    assert!(publish.contains("needs.windows_native_checks.result == 'success'"));
+    assert!(publish.contains("needs.macos_native_checks.result == 'success'"));
+    assert!(publish.contains(
+        "(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))"
+    ));
     assert!(publish.contains("!failure()"));
     assert!(publish.contains("!cancelled()"));
     let apple = jobs["apple_submission"]["if"].as_str().unwrap();
@@ -695,11 +721,21 @@ fn permissions_environments_and_all_task_inputs_keep_exact_step_scope() {
         let job = &jobs[name];
         assert_eq!(job["environment"].as_str(), Some(environment), "{name}");
         let permissions = job["permissions"].as_mapping().unwrap();
-        assert_eq!(permissions.len(), if oidc { 2 } else { 1 }, "{name}");
+        let dispatches_promote = matches!(name, "publish" | "promote_ios_partial");
+        let expected_perm_count = 1 + usize::from(oidc) + usize::from(dispatches_promote);
+        assert_eq!(permissions.len(), expected_perm_count, "{name}");
         assert_eq!(job["permissions"]["contents"].as_str(), Some(contents));
         assert_eq!(
             job["permissions"]["id-token"].as_str(),
             if oidc { Some("write") } else { None }
+        );
+        assert_eq!(
+            job["permissions"]["actions"].as_str(),
+            if dispatches_promote {
+                Some("write")
+            } else {
+                None
+            }
         );
         assert!(
             job["env"].is_null(),
@@ -1577,15 +1613,17 @@ fn run_test_input_gates_verify_contracts_uniformly() {
         );
     }
 
-    for (track_name, _) in TRACK_JOBS {
-        let track_job = &release["jobs"][track_name];
-        let track_if = track_job["if"].as_str().unwrap();
+    for gate_consumer in ["option1_signatures", "publish", "promote_ios_partial"] {
+        let consumer_if = release["jobs"][gate_consumer]["if"].as_str().unwrap();
         assert!(
-            track_if.contains(
+            consumer_if.contains(
                 "(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))"
             ),
-            "{track_name} must gate on launcher_contracts when inputs.run_test is true"
+            "{gate_consumer} must gate on launcher_contracts when inputs.run_test is true"
         );
+    }
+    for (track_name, _) in TRACK_JOBS {
+        let track_job = &release["jobs"][track_name];
         let track_steps = steps(track_job);
         assert!(
             !track_steps
@@ -1769,16 +1807,25 @@ fn desktop_verification_runs_two_required_jobs_without_signing_or_preview_secret
         assert_eq!(track["permissions"], checks["permissions"]);
         assert_eq!(track["environment"], checks["environment"]);
         assert_eq!(needs(track), needs(checks));
-        let guard = "inputs.build_only && inputs.run_test && !inputs.preview_windows_self_sign";
-        let eligible = track["if"].as_str().unwrap()
-            .replace("!cancelled() && ", &format!("!cancelled() && {guard} && "))
-            .replace("(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))", "needs.launcher_contracts.result == 'success'");
+        let guard = "inputs.run_test && !inputs.preview_windows_self_sign";
+        let eligible = track["if"]
+            .as_str()
+            .unwrap()
+            .replace("!cancelled() && ", &format!("!cancelled() && {guard} && "));
         assert_eq!(checks["if"].as_str(), Some(eligible.as_str()));
         assert_eq!(
             task(track)["env"]["LEAP_DESKTOP_CHECK"],
             format!("${{{{ {guard} && 'package' || 'full' }}}}")
         );
         assert_eq!(task(checks)["env"]["LEAP_DESKTOP_CHECK"], "native");
+        assert_eq!(
+            task(checks)["env"]["STORAGE_CONFIG"],
+            "${{ secrets.STORAGE_CONFIG }}"
+        );
+        assert_eq!(
+            task(checks)["env"]["BUILD_CACHE_STORAGE_CONFIG"],
+            "${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}"
+        );
         for job in [track, checks] {
             let build = task(job);
             assert!(job["continue-on-error"].is_null());

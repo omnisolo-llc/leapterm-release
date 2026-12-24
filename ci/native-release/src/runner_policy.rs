@@ -176,6 +176,9 @@ fn candidate_identity(env: &Value, target: &str, role: CandidateRole) -> bool {
                             )
                         ))
             }
+            "BUILD_CACHE_STORAGE_CONFIG" => {
+                value.as_str() == Some("${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}")
+            }
             "INPUT_PUBLIC_CANDIDATES_DIR" => {
                 role != CandidateRole::Produce
                     && value.as_str() == Some("${{ github.workspace }}/release-public-candidates")

@@ -177,5 +177,10 @@ fn public_writer_requires_ordered_native_archive_and_independent_readback_output
     assert!(script.contains("-f android_store_action=\"${ANDROID_ACTION}\""));
 
     let partial = &workflow["jobs"]["promote_ios_partial"];
-    assert_eq!(partial["needs"], json!(["resolve", "ios_track"]));
+    assert_eq!(
+        partial["needs"],
+        json!(["resolve", "launcher_contracts", "ios_track"])
+    );
+    assert_eq!(partial["permissions"]["actions"], "write");
+    assert_eq!(publish["permissions"]["actions"], "write");
 }

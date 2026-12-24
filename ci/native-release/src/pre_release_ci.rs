@@ -242,17 +242,66 @@ fn acquire_private_main_source(
     result
 }
 
-fn strip_checkout_credentials(env: &Environment) -> Environment {
+pub fn strip_checkout_credentials(env: &Environment) -> Environment {
     let mut parent = env.clone();
     for name in [
         "SOURCE_DEPLOY_KEY",
         "SOURCE_KNOWN_HOSTS",
         "SOURCE_SUBMODULE_TOKEN",
         "SOURCE_SUBMODULE_DEPLOY_KEY_BASE64",
+        "STORAGE_CONFIG",
+        "BUILD_CACHE_STORAGE_CONFIG",
+        "LEAP_TRUSTED_CI_CACHE_DIR",
     ] {
         parent.remove(name);
     }
     parent
+}
+
+/// Build the tightly scoped parent-only environment for `pre-release-cache-restore`
+/// and `pre-release-cache-save`. Contains ONLY minimal OS/Rust paths, source root,
+/// and private build-cache storage configuration; never receives checkout keys,
+/// signing secrets, or GitHub tokens.
+pub fn trusted_ci_cache_environment(
+    env: &Environment,
+    build_env: &Environment,
+    src: &Path,
+) -> Option<Environment> {
+    let storage = env
+        .get("STORAGE_CONFIG")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let build_cache = env
+        .get("BUILD_CACHE_STORAGE_CONFIG")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if storage.is_none() && build_cache.is_none() {
+        return None;
+    }
+    let mut cache_env = clean_environment(env);
+    for key in ["HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME"] {
+        if let Some(value) = build_env.get(key) {
+            cache_env.insert(key.into(), value.clone());
+        }
+    }
+    cache_env.insert(
+        "LEAP_RELEASE_SOURCE_ROOT".into(),
+        src.to_string_lossy().into_owned(),
+    );
+    if let Some(value) = storage {
+        cache_env.insert("STORAGE_CONFIG".into(), value.to_owned());
+    }
+    if let Some(value) = build_cache {
+        cache_env.insert("BUILD_CACHE_STORAGE_CONFIG".into(), value.to_owned());
+    }
+    Some(cache_env)
+}
+
+fn summarize_cache_counts(output: &[u8], first_key: &str, second_key: &str) -> Option<(u64, u64)> {
+    let parsed = crate::json::parse(output).ok()?;
+    let a = parsed.get(first_key)?.as_u64()?;
+    let b = parsed.get(second_key)?.as_u64()?;
+    Some((a, b))
 }
 
 fn create_private_scratch(
@@ -505,7 +554,113 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
                 predecessor.into(),
             );
         }
-        launch::build_and_dispatch_ci(&src, &root, &parent, &request, &mut bootstrap)?;
+        let (binary, build_env) = launch::build_release_cli(
+            &src,
+            &root,
+            &parent,
+            &request.identity.source_sha,
+            true,
+            &mut bootstrap,
+        )?;
+        let cache_session = if let Some(cache_env) =
+            trusted_ci_cache_environment(env, &build_env, &src)
+        {
+            let ci_cache = root.join("ci-cache");
+            launch::directory(&ci_cache)?;
+            let cache_args = vec![
+                "helper".into(),
+                "artifacts".into(),
+                "pre-release-cache-restore".into(),
+                "--stage".into(),
+                request.stage.clone(),
+                "--shard-index".into(),
+                request.shard_index.to_string(),
+                "--shard-count".into(),
+                request.shard_count.to_string(),
+                "--dir".into(),
+                ci_cache.to_string_lossy().into_owned(),
+            ];
+            match process::run(
+                &binary,
+                &cache_args,
+                &root,
+                &cache_env,
+                Duration::from_secs(600),
+                None,
+            ) {
+                Ok(out) => {
+                    if let Some((restored, missed)) =
+                        summarize_cache_counts(&out, "restored", "missed")
+                    {
+                        println!(
+                            "Native pre-release CI phase: private-cache-restore (restored={restored} missed={missed})"
+                        );
+                    } else {
+                        println!("Native pre-release CI phase: private-cache-restore (ok)");
+                    }
+                }
+                Err(_) => {
+                    println!("Native pre-release CI phase: private-cache-restore (skipped)");
+                }
+            }
+            parent.insert(
+                "LEAP_TRUSTED_CI_CACHE_DIR".into(),
+                ci_cache.to_string_lossy().into_owned(),
+            );
+            Some((ci_cache, cache_env))
+        } else {
+            None
+        };
+        let ci_outcome = launch::dispatch_pre_built_ci(
+            &src,
+            &root,
+            &binary,
+            &build_env,
+            &parent,
+            &request,
+            &mut bootstrap,
+        );
+        if let Some((ci_cache, cache_env)) = cache_session
+            && fs::symlink_metadata(&ci_cache)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            let save_args = vec![
+                "helper".into(),
+                "artifacts".into(),
+                "pre-release-cache-save".into(),
+                "--stage".into(),
+                request.stage.clone(),
+                "--shard-index".into(),
+                request.shard_index.to_string(),
+                "--shard-count".into(),
+                request.shard_count.to_string(),
+                "--dir".into(),
+                ci_cache.to_string_lossy().into_owned(),
+            ];
+            match process::run(
+                &binary,
+                &save_args,
+                &root,
+                &cache_env,
+                Duration::from_secs(600),
+                None,
+            ) {
+                Ok(out) => {
+                    if let Some((saved, skipped)) = summarize_cache_counts(&out, "saved", "skipped")
+                    {
+                        println!(
+                            "Native pre-release CI phase: private-cache-save (saved={saved} skipped={skipped})"
+                        );
+                    } else {
+                        println!("Native pre-release CI phase: private-cache-save (ok)");
+                    }
+                }
+                Err(_) => {
+                    println!("Native pre-release CI phase: private-cache-save (skipped)");
+                }
+            }
+        }
+        ci_outcome?;
         let summary = verify_nightly_stage_receipt(
             &root.join("release-work/source-ci-stage.json"),
             &request,
