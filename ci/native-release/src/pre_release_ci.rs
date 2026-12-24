@@ -518,7 +518,7 @@ pub fn stage_requires_full_history(stage: &str) -> bool {
 pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
     let (request, catalog_sha256) = build_stage_request(env)?;
     audit_nightly_workflow()?;
-    let (_scratch, root, src) = create_private_scratch(env, "native-nightly-ci-")?;
+    let (_scratch, root, src) = create_private_scratch(env, "n-")?;
     let mut bootstrap = launch::private_file(&root.join("bootstrap.log"), b"")?;
     launch::private_file(&root.join("task.log"), b"")?;
 
