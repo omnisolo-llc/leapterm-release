@@ -426,11 +426,11 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 20 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    // Verify all 22 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
     let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
-    assert_eq!(strategy["max-parallel"].as_u64(), Some(20));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(22));
     let include = strategy["matrix"]["include"].as_sequence().unwrap();
-    assert_eq!(include.len(), 20);
+    assert_eq!(include.len(), 22);
     let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
         std::collections::BTreeMap::new();
     let mut scopes = BTreeSet::new();
@@ -464,6 +464,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
         );
     }
     assert_eq!(stage_shards["flutter-vm"].0, 4);
+    assert_eq!(stage_shards["flutter-browser"].0, 3);
     assert_eq!(stage_shards["rust"].0, 3);
     assert_eq!(stage_shards["worker"].0, 2);
     assert_eq!(stage_shards["web"].0, 2);
@@ -488,7 +489,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     let flutter_if = flutter_cache["if"].as_str().unwrap();
     assert!(flutter_if.contains("matrix.stage != 'security'"));
     assert!(flutter_if.contains("matrix.stage != 'packaging'"));
-    assert!(flutter_if.contains("!(matrix.stage == 'rust' && matrix.shard_index != 1)"));
+    assert!(flutter_if.contains("!(matrix.stage == 'rust' && matrix.shard_index == 2)"));
     assert!(flutter_if.contains("!(matrix.stage == 'worker' && matrix.shard_index == 1)"));
 
     let pw_cache = gate_steps
@@ -503,7 +504,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     let pw_if = pw_cache["if"].as_str().unwrap();
     assert!(pw_if.contains("matrix.stage == 'web'"));
     assert!(pw_if.contains("matrix.stage == 'flutter-browser'"));
-    assert!(pw_if.contains("(matrix.stage == 'rust' && matrix.shard_index == 1)"));
+    assert!(pw_if.contains("(matrix.stage == 'rust' && matrix.shard_index != 2)"));
     assert!(!pw_if.contains("matrix.stage == 'worker'"));
 
     let ci_step = gate_steps
