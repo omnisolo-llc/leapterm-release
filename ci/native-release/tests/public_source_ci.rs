@@ -1061,7 +1061,7 @@ fn migration_inventory_fallback_walks_non_recursive_trees_without_exceeding_max_
 }
 
 #[test]
-fn sharded_17_cell_approval_and_report_require_complete_approved_partitions() {
+fn sharded_20_cell_approval_and_report_require_complete_approved_partitions() {
     use leap_release_launcher::ci_request::{approved_shard_count, job_name};
 
     let mut requests = Vec::new();
@@ -1125,7 +1125,7 @@ fn sharded_17_cell_approval_and_report_require_complete_approved_partitions() {
             stage_receipts.push((req, r));
         }
     }
-    assert_eq!(requests.len(), 17);
+    assert_eq!(requests.len(), 20);
 
     let sharded_approval_val = json!({
         "schema": "leapterm.source-ci.approval.v1",
@@ -1192,6 +1192,6 @@ fn sharded_17_cell_approval_and_report_require_complete_approved_partitions() {
     assert_eq!(ok["state"], "success");
 
     // Dropping one shard handoff must turn the status to failure!
-    let missing_handoff = source_status(&run_val, &handoffs[..16], &request("source")).unwrap();
+    let missing_handoff = source_status(&run_val, &handoffs[..19], &request("source")).unwrap();
     assert_eq!(missing_handoff["state"], "failure");
 }

@@ -149,9 +149,13 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
 
     // Approved shard configurations pass; unapproved or out-of-range shards fail closed.
     for (stage, idx, count) in [
-        ("flutter-vm", "0", "3"),
-        ("flutter-vm", "2", "3"),
-        ("rust", "1", "2"),
+        ("flutter-vm", "0", "4"),
+        ("flutter-vm", "3", "4"),
+        ("rust", "0", "3"),
+        ("rust", "1", "3"),
+        ("rust", "2", "3"),
+        ("worker", "0", "2"),
+        ("worker", "1", "2"),
         ("web", "0", "2"),
         ("source", "0", "1"),
     ] {
@@ -167,9 +171,10 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
     }
     for (stage, idx, count) in [
         ("source", "0", "2"),
-        ("rust", "2", "2"),
-        ("rust", "0", "3"),
-        ("flutter-vm", "3", "3"),
+        ("rust", "3", "3"),
+        ("rust", "0", "4"),
+        ("flutter-vm", "4", "4"),
+        ("worker", "0", "3"),
         ("web", "0", "0"),
     ] {
         let mut bad = valid_nightly_env("schedule");
@@ -183,6 +188,99 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
             "expected rejection for {stage} {idx}/{count}"
         );
     }
+}
+
+#[test]
+fn pre_release_ci_strips_storage_secrets_from_child_and_scopes_cache_env() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("ci-cache");
+    fs::create_dir(&cache_dir).unwrap();
+    let mut env = valid_nightly_env("schedule");
+    env.insert("SOURCE_DEPLOY_KEY".into(), "deploy-secret".into());
+    env.insert("SOURCE_KNOWN_HOSTS".into(), "known-hosts".into());
+    env.insert("STORAGE_CONFIG".into(), r#"{"token":"secret-tok"}"#.into());
+    env.insert(
+        "BUILD_CACHE_STORAGE_CONFIG".into(),
+        r#"{"bucket":"cache-bkt"}"#.into(),
+    );
+    env.insert(
+        "LEAP_TRUSTED_CI_CACHE_DIR".into(),
+        cache_dir.to_string_lossy().into_owned(),
+    );
+
+    let stripped = leap_release_launcher::pre_release_ci::strip_checkout_credentials(&env);
+    for forbidden in [
+        "SOURCE_DEPLOY_KEY",
+        "SOURCE_KNOWN_HOSTS",
+        "STORAGE_CONFIG",
+        "BUILD_CACHE_STORAGE_CONFIG",
+        "LEAP_TRUSTED_CI_CACHE_DIR",
+    ] {
+        assert!(
+            !stripped.contains_key(forbidden),
+            "strip_checkout_credentials must remove {forbidden}"
+        );
+    }
+
+    let build_env = Environment::from([
+        ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+        (
+            "CARGO_HOME".into(),
+            temp.path().join("cargo").to_string_lossy().into_owned(),
+        ),
+        (
+            "CARGO_TARGET_DIR".into(),
+            temp.path().join("target").to_string_lossy().into_owned(),
+        ),
+        (
+            "RUSTUP_HOME".into(),
+            temp.path().join("rustup").to_string_lossy().into_owned(),
+        ),
+    ]);
+    let cache_env = leap_release_launcher::pre_release_ci::trusted_ci_cache_environment(
+        &env,
+        &build_env,
+        temp.path(),
+    )
+    .expect("cache_env must be constructed when storage config is set");
+    assert_eq!(
+        cache_env.get("STORAGE_CONFIG").map(String::as_str),
+        Some(r#"{"token":"secret-tok"}"#)
+    );
+    assert_eq!(
+        cache_env
+            .get("BUILD_CACHE_STORAGE_CONFIG")
+            .map(String::as_str),
+        Some(r#"{"bucket":"cache-bkt"}"#)
+    );
+    assert!(!cache_env.contains_key("SOURCE_DEPLOY_KEY"));
+    assert!(!cache_env.contains_key("SOURCE_KNOWN_HOSTS"));
+    assert!(!cache_env.contains_key("GITHUB_TOKEN"));
+
+    // Child CI environment receives validated LEAP_TRUSTED_CI_CACHE_DIR ONLY when
+    // set explicitly by trusted parent, and NEVER receives STORAGE_CONFIG.
+    let mut parent = stripped;
+    parent.insert(
+        "LEAP_TRUSTED_CI_CACHE_DIR".into(),
+        cache_dir.to_string_lossy().into_owned(),
+    );
+    parent.insert(
+        "STORAGE_CONFIG".into(),
+        r#"{"token":"must-not-leak"}"#.into(),
+    );
+    parent.insert(
+        "BUILD_CACHE_STORAGE_CONFIG".into(),
+        r#"{"bucket":"must-not-leak"}"#.into(),
+    );
+    let child =
+        leap_release_launcher::ci_request::ci_child_environment(&parent, &sample_request("rust"))
+            .unwrap();
+    assert_eq!(
+        child.get("LEAP_TRUSTED_CI_CACHE_DIR").map(String::as_str),
+        Some(cache_dir.to_string_lossy().as_ref())
+    );
+    assert!(!child.contains_key("STORAGE_CONFIG"));
+    assert!(!child.contains_key("BUILD_CACHE_STORAGE_CONFIG"));
 }
 
 #[test]
@@ -328,11 +426,11 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 17 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    // Verify all 20 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
     let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
-    assert_eq!(strategy["max-parallel"].as_u64(), Some(17));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(20));
     let include = strategy["matrix"]["include"].as_sequence().unwrap();
-    assert_eq!(include.len(), 17);
+    assert_eq!(include.len(), 20);
     let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
         std::collections::BTreeMap::new();
     let mut scopes = BTreeSet::new();
@@ -365,8 +463,9 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
             "incomplete shard partition for {stage}"
         );
     }
-    assert_eq!(stage_shards["flutter-vm"].0, 3);
-    assert_eq!(stage_shards["rust"].0, 2);
+    assert_eq!(stage_shards["flutter-vm"].0, 4);
+    assert_eq!(stage_shards["rust"].0, 3);
+    assert_eq!(stage_shards["worker"].0, 2);
     assert_eq!(stage_shards["web"].0, 2);
 
     // Verify source_ci_gate conditional public toolchain caches (exact keys, zero restore-keys) and diagnostic retention.
@@ -389,7 +488,8 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     let flutter_if = flutter_cache["if"].as_str().unwrap();
     assert!(flutter_if.contains("matrix.stage != 'security'"));
     assert!(flutter_if.contains("matrix.stage != 'packaging'"));
-    assert!(flutter_if.contains("matrix.stage == 'rust' && matrix.shard_index == 1"));
+    assert!(flutter_if.contains("!(matrix.stage == 'rust' && matrix.shard_index != 1)"));
+    assert!(flutter_if.contains("!(matrix.stage == 'worker' && matrix.shard_index == 1)"));
 
     let pw_cache = gate_steps
         .iter()
@@ -403,6 +503,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     let pw_if = pw_cache["if"].as_str().unwrap();
     assert!(pw_if.contains("matrix.stage == 'web'"));
     assert!(pw_if.contains("matrix.stage == 'flutter-browser'"));
+    assert!(pw_if.contains("(matrix.stage == 'rust' && matrix.shard_index == 1)"));
     assert!(!pw_if.contains("matrix.stage == 'worker'"));
 
     let ci_step = gate_steps
@@ -418,6 +519,14 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
         ci_step["env"]["LEAP_PUBLIC_PLAYWRIGHT_CACHE_DIR"]
             .as_str()
             .is_some_and(|v| v.contains("public-toolchain-cache/playwright-chromium"))
+    );
+    assert_eq!(
+        ci_step["env"]["STORAGE_CONFIG"].as_str(),
+        Some("${{ secrets.STORAGE_CONFIG }}")
+    );
+    assert_eq!(
+        ci_step["env"]["BUILD_CACHE_STORAGE_CONFIG"].as_str(),
+        Some("${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}")
     );
     assert!(gate_steps.iter().any(|s| {
         s["run"].as_str() == Some("bash ci/native-release/run.sh retain-nightly-diagnostics")

@@ -143,6 +143,7 @@ pub fn task_environment(parent: &Environment) -> Environment {
                 | "RESOLVED_BUILD_NUMBER"
                 | "BUILD_CONFIG"
                 | "STORAGE_CONFIG"
+                | "BUILD_CACHE_STORAGE_CONFIG"
                 | "SIGNING_CONFIG"
                 | "DOWNLOAD_CONFIG"
                 | "APPLE_CONFIG"
@@ -225,7 +226,6 @@ fn desktop_check<'a>(
         None | Some("full") => Ok(None),
         Some(check @ ("package" | "native"))
             if command == "verify-build"
-                && request.build_only
                 && request.run_test
                 && !request.preview_windows_self_sign
                 && matches!(required(env, "RELEASE_TARGET")?, "windows" | "macos") =>
@@ -237,7 +237,7 @@ fn desktop_check<'a>(
 }
 
 #[test]
-fn desktop_jobs_require_unsigned_verification_with_tests() {
+fn desktop_jobs_require_verify_build_with_tests_and_no_preview() {
     let mut env = Environment::new();
     let mut request = Request::parse(
         &serde_json::json!({
@@ -247,19 +247,20 @@ fn desktop_jobs_require_unsigned_verification_with_tests() {
         .to_string(),
     )
     .unwrap();
-    for target in ["windows", "macos"] {
-        env.insert("RELEASE_TARGET".into(), target.into());
-        for job in ["package", "native"] {
-            env.insert("LEAP_DESKTOP_CHECK".into(), job.into());
-            assert_eq!(
-                desktop_check(&env, "verify-build", &request).unwrap(),
-                Some(job)
-            );
-            assert!(desktop_check(&env, "run", &request).is_err());
+    for build_only in [true, false] {
+        request.build_only = build_only;
+        for target in ["windows", "macos"] {
+            env.insert("RELEASE_TARGET".into(), target.into());
+            for job in ["package", "native"] {
+                env.insert("LEAP_DESKTOP_CHECK".into(), job.into());
+                assert_eq!(
+                    desktop_check(&env, "verify-build", &request).unwrap(),
+                    Some(job)
+                );
+                assert!(desktop_check(&env, "run", &request).is_err());
+            }
         }
     }
-    request.build_only = false;
-    assert!(desktop_check(&env, "verify-build", &request).is_err());
     request.build_only = true;
     request.preview_windows_self_sign = true;
     assert!(desktop_check(&env, "verify-build", &request).is_err());
@@ -297,7 +298,7 @@ pub fn validate_configuration(env: &Environment, command: &str) -> Result<Reques
     }
     let mut request = Request::parse(required(env, "RELEASE_REQUEST")?)?;
     request.validate_target(target)?;
-    desktop_check(env, command, &request)?;
+    let native_desktop_check = desktop_check(env, command, &request)? == Some("native");
     if command == "verify-ios" && (!request.build_only || request.ios_action != "skip") {
         return Err("verify-ios requires unsigned build-only request");
     }
@@ -314,7 +315,10 @@ pub fn validate_configuration(env: &Environment, command: &str) -> Result<Reques
         if target != "resolve" && required(env, "RESOLVED_SOURCE_SHA")? != request.source_sha {
             return Err("Full release source differs from resolver");
         }
-        if target != "resolve" && !["windows-sdk", "retain-artifacts"].contains(&command) {
+        if target != "resolve"
+            && !native_desktop_check
+            && !["windows-sdk", "retain-artifacts"].contains(&command)
+        {
             let config = crate::json::parse(required(env, "BUILD_CONFIG")?.as_bytes())?;
             if config
                 .get("LEAP_ENABLE_VPN")
@@ -1299,6 +1303,103 @@ pub fn build_and_dispatch_ci(
     build_native_stage(src, root, env, NativeStage::Ci(request), bootstrap)
 }
 
+/// Execute a CI stage using a `leap-release` binary already compiled from the
+/// exact verified `src` in the same scratch root.
+pub(crate) fn dispatch_pre_built_ci(
+    src: &Path,
+    root: &Path,
+    binary: &Path,
+    build: &Environment,
+    env: &Environment,
+    request: &crate::ci_request::SourceCiRequest,
+    bootstrap: &mut fs::File,
+) -> Result<()> {
+    crate::ci_request::SourceCiRequest::parse(
+        &serde_json::to_value(request).map_err(|_| "Invalid CI request encoding")?,
+    )?;
+    if request.identity.builder_sha != required(env, "GITHUB_SHA")? {
+        return Err("CI builder differs from executing revision");
+    }
+    for name in ["identity", "known_hosts", "website-identity"] {
+        if root.join(name).exists() {
+            return Err("Checkout credential cleanup failed");
+        }
+    }
+    let checkout = clean_environment(env);
+    source::verify(src, &request.identity.source_sha, &checkout, false, 0)?;
+    source::verify_tools(src, &checkout)?;
+    let frozen = crate::guards::Frozen::tree(&src.join("tools"), false)?;
+    frozen.verify()?;
+    if !fs::symlink_metadata(binary).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        return Err("Native release executable missing");
+    }
+    let work = root.join("release-work");
+    directory(&work)?;
+    let mut task = crate::ci_request::ci_child_environment(env, request)?;
+    for key in [
+        "HOME",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+        "CARGO_BUILD_JOBS",
+    ] {
+        task.insert(key.into(), build[key].clone());
+    }
+    let request_path = work.join("ci-request.json");
+    let raw = serde_json::to_vec(request).map_err(|_| "Invalid CI request encoding")?;
+    private_file(&request_path, &raw)?;
+    task.insert(
+        "CARGO_BUILD_JOBS".into(),
+        crate::ci_request::ci_cargo_build_jobs(),
+    );
+    apply_stage_boundary_env(&NativeStage::Ci(request), env, src, root, &mut task)?;
+    println!("Native release phase: private-task");
+    let arguments = vec![
+        "ci".into(),
+        "--root".into(),
+        src.to_string_lossy().into_owned(),
+        "--work-dir".into(),
+        work.to_string_lossy().into_owned(),
+        "--request".into(),
+        request_path.to_string_lossy().into_owned(),
+    ];
+    let outcome = process::run(
+        binary,
+        &arguments,
+        root,
+        &task,
+        Duration::from_secs(18000),
+        Some(bootstrap),
+    );
+    let task_log = root.join("task.log");
+    let task_empty = fs::symlink_metadata(&task_log)
+        .map(|meta| meta.len() == 0)
+        .unwrap_or(true);
+    if task_empty {
+        for fallback in ["native-ios.log", "build.log"] {
+            let log_path = work.join(fallback);
+            if let Ok(meta) = fs::symlink_metadata(&log_path)
+                && meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.len() <= 8 * 1024 * 1024
+            {
+                let _ = fs::copy(&log_path, &task_log);
+                break;
+            }
+        }
+    }
+    outcome.map_err(|error| match error {
+        "Build command failed; inspect private diagnostics" => {
+            "Private release task failed; native CLI compilation and tests passed; inspect private diagnostics"
+        }
+        _ => error,
+    })?;
+    frozen.verify()?;
+    source::verify_tools(src, &checkout)?;
+    source::verify(src, &request.identity.source_sha, &checkout, false, 0)?;
+    Ok(())
+}
+
 enum NativeStage<'a> {
     Release(&'a Request, &'a str),
     Ci(&'a crate::ci_request::SourceCiRequest),
@@ -1377,14 +1478,16 @@ fn build_native_stage(
             | "verify-private-final-archive"
             | "publish-candidates",
         ) => true,
-        NativeStage::Release(request, "verify-build") => !request.run_test,
+        NativeStage::Release(request, "verify-build") => {
+            !request.run_test || request.verified_pre_release_ci
+        }
         _ => false,
     };
-    if matches!(&stage, NativeStage::Ci(_)) {
-        build.insert("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), "0".into());
-        build.insert("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "256".into());
-        build.insert("CARGO_PROFILE_RELEASE_STRIP".into(), "none".into());
-    }
+    // Compile the ephemeral `leap-release` orchestration tool quickly (without
+    // forwarding CARGO_PROFILE_RELEASE_* into product builds).
+    build.insert("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), "0".into());
+    build.insert("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "256".into());
+    build.insert("CARGO_PROFILE_RELEASE_STRIP".into(), "none".into());
     let binary_name = if cfg!(windows) {
         "leap-release.exe"
     } else {
@@ -1600,7 +1703,7 @@ fn build_native_stage(
                     "--request".into(),
                     request_path.to_string_lossy().into_owned(),
                 ],
-                10000,
+                18000,
             )
         }
         NativeStage::WindowsSdk(_, operation) => {

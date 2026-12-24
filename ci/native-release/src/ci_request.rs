@@ -31,7 +31,7 @@ pub const CI_STAGES: [&str; 13] = [
     "agent-lifecycle",
 ];
 
-pub const MAX_CI_CELLS: usize = 17;
+pub const MAX_CI_CELLS: usize = 20;
 
 pub fn ci_cargo_build_jobs() -> String {
     std::thread::available_parallelism()
@@ -42,8 +42,9 @@ pub fn ci_cargo_build_jobs() -> String {
 
 pub fn approved_shard_count(stage: &str) -> u16 {
     match stage {
-        "flutter-vm" => 3,
-        "rust" | "web" => 2,
+        "flutter-vm" => 4,
+        "rust" => 3,
+        "worker" | "web" => 2,
         _ => 1,
     }
 }
@@ -249,6 +250,19 @@ pub fn ci_child_environment(
             "LEAP_E2E_AGENT_PREDECESSOR_COMMIT".into(),
             predecessor.clone(),
         );
+    }
+    if let Some(cache_dir) = parent
+        .get("LEAP_TRUSTED_CI_CACHE_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let path = Path::new(cache_dir);
+        if path.is_absolute()
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            result.insert("LEAP_TRUSTED_CI_CACHE_DIR".into(), cache_dir.to_owned());
+        }
     }
     crate::forward_public_toolchain_caches(parent, &mut result);
     Ok(result)
