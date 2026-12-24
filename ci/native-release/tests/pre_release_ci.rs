@@ -157,6 +157,8 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
         ("worker", "0", "2"),
         ("worker", "1", "2"),
         ("web", "0", "2"),
+        ("packaging", "0", "2"),
+        ("packaging", "1", "2"),
         ("source", "0", "1"),
     ] {
         let mut sharded = valid_nightly_env("schedule");
@@ -175,6 +177,8 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
         ("rust", "0", "4"),
         ("flutter-vm", "4", "4"),
         ("worker", "0", "3"),
+        ("packaging", "2", "2"),
+        ("packaging", "0", "3"),
         ("web", "0", "0"),
     ] {
         let mut bad = valid_nightly_env("schedule");
@@ -426,11 +430,11 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 22 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    // Verify all 23 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
     let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
-    assert_eq!(strategy["max-parallel"].as_u64(), Some(22));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(23));
     let include = strategy["matrix"]["include"].as_sequence().unwrap();
-    assert_eq!(include.len(), 22);
+    assert_eq!(include.len(), 23);
     let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
         std::collections::BTreeMap::new();
     let mut scopes = BTreeSet::new();
@@ -468,6 +472,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert_eq!(stage_shards["rust"].0, 3);
     assert_eq!(stage_shards["worker"].0, 2);
     assert_eq!(stage_shards["web"].0, 2);
+    assert_eq!(stage_shards["packaging"].0, 2);
 
     // Verify source_ci_gate conditional public toolchain caches (exact keys, zero restore-keys) and diagnostic retention.
     let gate_steps = parsed["jobs"]["source_ci_gate"]["steps"]
