@@ -812,3 +812,51 @@ fn runner_temp_reuses_native_target_dir_across_sequential_steps_when_hosted() {
         "second sequential step in same job should reuse warm binary: {cargo_log}"
     );
 }
+
+#[test]
+fn transient_fetch_failure_retries_and_succeeds_against_real_repo() {
+    let fixture = Fixture::new();
+    let bin = fixture._temp.path().join("bin");
+    let real_transport = bin.join("git");
+    let inner_transport = bin.join("git-inner");
+    fs::rename(&real_transport, &inner_transport).unwrap();
+    let attempts_file = fixture._temp.path().join("fetch-attempts.log");
+    let wrapper = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+is_fetch=0
+for arg in "${{args[@]}}"; do
+  if [[ "$arg" == "fetch" ]]; then
+    is_fetch=1
+    break
+  fi
+done
+if [[ "$is_fetch" == "1" ]]; then
+  echo attempt >> {attempts}
+  count="$(wc -l < {attempts} | tr -d '[:space:]')"
+  if [[ "$count" == "1" ]]; then
+    echo "Connection closed by remote host during fetch" >&2
+    exit 128
+  fi
+fi
+exec {inner} "$@"
+"#,
+        attempts = quoted(&attempts_file),
+        inner = quoted(&inner_transport),
+    );
+    script(&real_transport, &wrapper);
+
+    let out = fixture.run("resolve", "resolve", true, false);
+    assert!(
+        out.status.success(),
+        "expected transient fetch failure to recover on retry: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = fs::read_to_string(&attempts_file).unwrap();
+    assert_eq!(
+        recorded.lines().count(),
+        2,
+        "fetch must retry immediately after first failure and succeed on attempt 2: {recorded}"
+    );
+}

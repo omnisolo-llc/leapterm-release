@@ -428,7 +428,7 @@ pub fn checkout_environment(env: &Environment, key: &Path, known: &Path) -> Resu
     } else {
         crate::null_device()
     };
-    safe.insert("GIT_SSH_COMMAND".into(),format!("{} -F {} -i {} -o IdentityAgent=none -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile={} -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=30",quote(&ssh.to_string_lossy().replace('\\',"/")),ssh_null,quote(&key.to_string_lossy().replace('\\',"/")),quote(&known.to_string_lossy().replace('\\',"/")),ssh_null));
+    safe.insert("GIT_SSH_COMMAND".into(),format!("{} -F {} -i {} -o IdentityAgent=none -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile={} -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o TCPKeepAlive=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=30",quote(&ssh.to_string_lossy().replace('\\',"/")),ssh_null,quote(&key.to_string_lossy().replace('\\',"/")),quote(&known.to_string_lossy().replace('\\',"/")),ssh_null));
     safe.insert("GIT_SSH_VARIANT".into(), "ssh".into());
     Ok(safe)
 }
@@ -925,7 +925,7 @@ pub(crate) fn fetch_reviewed_branch(
 ) -> Result<String> {
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/reviewed");
     if full_history {
-        source::git(
+        source::git_retry(
             src,
             &git_args(&[
                 "-c",
@@ -937,11 +937,13 @@ pub(crate) fn fetch_reviewed_branch(
                 &refspec,
             ]),
             acquisition,
+            Duration::from_secs(300),
+            3,
         )?;
         return source::resolve_revision(src, requested_sha, acquisition);
     }
     let depth_arg = format!("--depth={}", min_depth.max(1));
-    source::git(
+    source::git_retry(
         src,
         &git_args(&[
             "-c",
@@ -954,6 +956,8 @@ pub(crate) fn fetch_reviewed_branch(
             &refspec,
         ]),
         acquisition,
+        Duration::from_secs(180),
+        3,
     )?;
     match source::resolve_revision(src, requested_sha, acquisition) {
         Ok(sha) => Ok(sha),
@@ -971,7 +975,7 @@ pub(crate) fn fetch_reviewed_branch(
             }
             args.push("origin".into());
             args.push(refspec);
-            source::git(src, &args, acquisition)?;
+            source::git_retry(src, &args, acquisition, Duration::from_secs(300), 3)?;
             source::resolve_revision(src, requested_sha, acquisition)
         }
     }

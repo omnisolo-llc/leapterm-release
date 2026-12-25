@@ -670,7 +670,7 @@ try {
 
         $KeyPosix = $KeyPath -replace '\\', '/'
         $KhPosix = $KhPath -replace '\\', '/'
-        $SshCmd = "ssh -F NUL -i '$KeyPosix' -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$KhPosix' -o GlobalKnownHostsFile=NUL -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ConnectTimeout=30"
+        $SshCmd = "ssh -F NUL -i '$KeyPosix' -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$KhPosix' -o GlobalKnownHostsFile=NUL -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o TCPKeepAlive=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=30"
 
         $gitArgsBase = @(
             '-c', 'protocol.allow=never',
@@ -678,7 +678,9 @@ try {
             '-c', 'core.hooksPath=NUL',
             '-c', 'submodule.recurse=false',
             '-c', 'core.symlinks=false',
-            '-c', 'transfer.fsckObjects=true'
+            '-c', 'transfer.fsckObjects=true',
+            '-c', 'http.lowSpeedLimit=1000',
+            '-c', 'http.lowSpeedTime=60'
         )
 
         $origSsh = $env:GIT_SSH_COMMAND
@@ -688,8 +690,18 @@ try {
             $env:GIT_TERMINAL_PROMPT = '0'
             & git @gitArgsBase init -q $LibDir | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
-            & git -C $LibDir @gitArgsBase fetch --no-tags --depth=1 -- $env:RELEASE_LIB_REPO $FetchSpec 2>$null
-            if ($LASTEXITCODE -ne 0) { throw 'Release library fetch failed' }
+            $fetched = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                & git -C $LibDir @gitArgsBase fetch --no-tags --depth=1 -- $env:RELEASE_LIB_REPO $FetchSpec 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $fetched = $true
+                    break
+                }
+                if ($attempt -lt 3) {
+                    Start-Sleep -Seconds $attempt
+                }
+            }
+            if (-not $fetched) { throw 'Release library fetch failed' }
             $ResolvedSha = (& git -C $LibDir rev-parse --verify 'FETCH_HEAD^{commit}').Trim()
             if ($ResolvedSha -ne $env:RELEASE_LIB_SHA) {
                 throw 'Release library commit SHA pin mismatch.'

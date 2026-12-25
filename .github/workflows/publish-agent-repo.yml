@@ -97,7 +97,6 @@ jobs:
             --dest "${SRC_DIR}" >/dev/null
           unset SOURCE_DEPLOY_KEY SOURCE_KNOWN_HOSTS SOURCE_REPO
           RESOLVED_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
-          echo "::add-mask::${RESOLVED_SHA}"
           if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Error: invalid resolved source SHA" >&2
             exit 1
