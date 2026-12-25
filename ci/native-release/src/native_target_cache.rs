@@ -30,8 +30,13 @@ pub enum CacheLookup {
 
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
-    if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        return PathBuf::from(rest);
+    {
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\")) {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            return PathBuf::from(rest);
+        }
     }
     path
 }

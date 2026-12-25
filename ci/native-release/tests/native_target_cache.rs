@@ -261,11 +261,25 @@ fn create_real_vendored_workspace(root: &Path) -> (std::path::PathBuf, std::path
     (src, cli)
 }
 
+fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\")) {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 #[test]
 fn resolve_native_target_dir_and_cargo_home_enforce_runner_temp_boundaries() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("job-root");
-    let runner = temp.path().join("runner");
+    let base = strip_verbatim(temp.path().canonicalize().unwrap());
+    let root = base.join("job-root");
+    let runner = base.join("runner");
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&runner).unwrap();
 
@@ -273,11 +287,11 @@ fn resolve_native_target_dir_and_cargo_home_enforce_runner_temp_boundaries() {
         Environment::from([("RUNNER_TEMP".into(), runner.to_string_lossy().into_owned())]);
     assert_eq!(
         resolve_native_target_dir(&root, &local_env).unwrap(),
-        root.canonicalize().unwrap().join("native-target")
+        root.join("native-target")
     );
     assert_eq!(
         resolve_native_cargo_home(&root, &local_env).unwrap(),
-        root.canonicalize().unwrap().join("cargo-home")
+        root.join("cargo-home")
     );
 
     let gha_env = Environment::from([
@@ -285,10 +299,7 @@ fn resolve_native_target_dir_and_cargo_home_enforce_runner_temp_boundaries() {
         ("RUNNER_OS".into(), "Linux".into()),
         ("RUNNER_ARCH".into(), "X64".into()),
     ]);
-    let expected_root = runner
-        .canonicalize()
-        .unwrap()
-        .join("leap-native-release-target");
+    let expected_root = runner.join("leap-native-release-target");
     let expected_leaf = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     assert_eq!(
         resolve_native_target_dir(&root, &gha_env).unwrap(),
@@ -301,9 +312,9 @@ fn resolve_native_target_dir_and_cargo_home_enforce_runner_temp_boundaries() {
 
     #[cfg(unix)]
     {
-        let bad_target = temp.path().join("outside");
+        let bad_target = base.join("outside");
         fs::create_dir(&bad_target).unwrap();
-        let sym_runner = temp.path().join("sym-runner");
+        let sym_runner = base.join("sym-runner");
         std::os::unix::fs::symlink(&bad_target, &sym_runner).unwrap();
         let bad_env = Environment::from([
             (
@@ -321,33 +332,27 @@ fn resolve_native_target_dir_and_cargo_home_enforce_runner_temp_boundaries() {
 fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() {
     let server = LoopbackS3Server::start();
     let temp = tempfile::tempdir().unwrap();
-    let runner = temp.path().join("runner");
-    let root = temp.path().join("work");
+    let base = strip_verbatim(temp.path().canonicalize().unwrap());
+    let runner = base.join("runner");
+    let root = base.join("work");
     fs::create_dir_all(&runner).unwrap();
     fs::create_dir_all(&root).unwrap();
-    let (src, cli) = create_real_vendored_workspace(temp.path());
+    let (src, cli) = create_real_vendored_workspace(&base);
 
-    let host_path = std::env::var("PATH").unwrap();
+    let os_clean = leap_release_launcher::clean_environment(&std::env::vars().collect());
     let cargo_home = root.join("cargo-home");
     fs::create_dir_all(&cargo_home).unwrap();
-    let mut build_env = Environment::from([
-        ("PATH".into(), host_path.clone()),
-        ("HOME".into(), root.to_string_lossy().into_owned()),
-        (
-            "CARGO_HOME".into(),
-            cargo_home.to_string_lossy().into_owned(),
-        ),
-    ]);
-    if let Ok(rh) = std::env::var("RUSTUP_HOME") {
-        build_env.insert("RUSTUP_HOME".into(), rh);
-    }
-    let cache_env = Environment::from([
-        ("PATH".into(), host_path),
-        (
-            "BUILD_CACHE_STORAGE_CONFIG".into(),
-            server.storage_config_json(),
-        ),
-    ]);
+    let mut build_env = os_clean.clone();
+    build_env.insert("HOME".into(), root.to_string_lossy().into_owned());
+    build_env.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+    let mut cache_env = os_clean;
+    cache_env.insert(
+        "BUILD_CACHE_STORAGE_CONFIG".into(),
+        server.storage_config_json(),
+    );
 
     let target_dir = root.join("native-target");
     fs::create_dir_all(&target_dir).unwrap();
@@ -403,25 +408,17 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
         let store = server.store.lock().unwrap();
         assert_eq!(store.put_count, 1);
         assert!(store.objects.contains_key(&key));
-        let inspect = Command::new("tar")
-            .args(["-tzf", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
+        let inspect_tar = base.join("inspect.tar.gz");
+        fs::write(&inspect_tar, &store.objects[&key].1).unwrap();
+        let listing = Command::new("tar")
+            .current_dir(&base)
+            .args(["-tzf", "inspect.tar.gz"])
+            .output()
             .unwrap();
-        let archive_bytes = store.objects[&key].1.clone();
-        let mut child = inspect;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&archive_bytes)
-            .unwrap();
-        let listing = child.wait_with_output().unwrap();
         assert!(listing.status.success());
         let text = String::from_utf8_lossy(&listing.stdout);
         assert!(
-            text.contains("ext_dep"),
+            text.contains("ext_dep") || text.contains("ext-dep"),
             "missing external crate in archive: {text}"
         );
         assert!(
