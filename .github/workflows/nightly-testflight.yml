@@ -154,7 +154,7 @@ jobs:
     if: ${{ !cancelled() && needs.policy.result == 'success' && needs.resolve_nightly.result == 'success' && needs.resolve_nightly.outputs.skip_duplicate != 'true' && needs.resolve_nightly.outputs.already_verified != 'true' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
-      max-parallel: 23
+      max-parallel: 25
       matrix:
         include:
           - stage: source
@@ -184,24 +184,34 @@ jobs:
             scope: nightly-ci-rust-3-of-3
           - stage: flutter-vm
             shard_index: 0
-            shard_count: 4
-            label: flutter-vm (1/4)
-            scope: nightly-ci-flutter-vm-1-of-4
+            shard_count: 6
+            label: flutter-vm (1/6)
+            scope: nightly-ci-flutter-vm-1-of-6
           - stage: flutter-vm
             shard_index: 1
-            shard_count: 4
-            label: flutter-vm (2/4)
-            scope: nightly-ci-flutter-vm-2-of-4
+            shard_count: 6
+            label: flutter-vm (2/6)
+            scope: nightly-ci-flutter-vm-2-of-6
           - stage: flutter-vm
             shard_index: 2
-            shard_count: 4
-            label: flutter-vm (3/4)
-            scope: nightly-ci-flutter-vm-3-of-4
+            shard_count: 6
+            label: flutter-vm (3/6)
+            scope: nightly-ci-flutter-vm-3-of-6
           - stage: flutter-vm
             shard_index: 3
-            shard_count: 4
-            label: flutter-vm (4/4)
-            scope: nightly-ci-flutter-vm-4-of-4
+            shard_count: 6
+            label: flutter-vm (4/6)
+            scope: nightly-ci-flutter-vm-4-of-6
+          - stage: flutter-vm
+            shard_index: 4
+            shard_count: 6
+            label: flutter-vm (5/6)
+            scope: nightly-ci-flutter-vm-5-of-6
+          - stage: flutter-vm
+            shard_index: 5
+            shard_count: 6
+            label: flutter-vm (6/6)
+            scope: nightly-ci-flutter-vm-6-of-6
           - stage: flutter-browser
             shard_index: 0
             shard_count: 3
