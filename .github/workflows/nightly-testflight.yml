@@ -294,9 +294,14 @@ jobs:
             scope: nightly-ci-web-2-of-2
           - stage: mcp
             shard_index: 0
-            shard_count: 1
-            label: mcp
-            scope: nightly-ci-mcp
+            shard_count: 2
+            label: mcp (1/2)
+            scope: nightly-ci-mcp-1-of-2
+          - stage: mcp
+            shard_index: 1
+            shard_count: 2
+            label: mcp (2/2)
+            scope: nightly-ci-mcp-2-of-2
           - stage: relay
             shard_index: 0
             shard_count: 2
