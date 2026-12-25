@@ -184,7 +184,7 @@ fn create_real_vendored_workspace(root: &Path) -> (std::path::PathBuf, std::path
     let src = root.join("source");
     let vendor_ext = src.join("vendor/ext-dep");
     let local_proto = src.join("local-deps/local-proto");
-    let cli = src.join("tools/release-cli");
+    let cli = src.join("cli-crates/sample-cli");
     fs::create_dir_all(vendor_ext.join("src")).unwrap();
     fs::create_dir_all(local_proto.join("src")).unwrap();
     fs::create_dir_all(cli.join("src")).unwrap();
@@ -354,22 +354,31 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
         server.storage_config_json(),
     );
 
+    let manifest = cli.join("Cargo.toml");
     let target_dir = root.join("native-target");
     fs::create_dir_all(&target_dir).unwrap();
     let vv = read_rustc_vv(&src, &build_env, &["-Vv"]).unwrap();
-    let key = compute_key_with_rustc(&src, &target_dir, &build_env, &vv).unwrap();
+    let key = compute_key_with_rustc(&src, &manifest, &target_dir, &build_env, &vv).unwrap();
     assert!(key.starts_with("native-target-cache/v1/"));
     const {
         assert!(MAX_NATIVE_TARGET_CACHE_BYTES == 512 * 1024 * 1024);
     }
 
     // 1) Initial miss
-    let first =
-        restore_with_options(&src, &root, &target_dir, &build_env, &cache_env, true, &[]).unwrap();
+    let first = restore_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &cache_env,
+        true,
+        &[],
+    )
+    .unwrap();
     assert_eq!(first, CacheLookup::Miss(key.clone()));
 
     // 2) Real cargo build compiles ext-dep + api-protocol + leap-release
-    let manifest = cli.join("Cargo.toml");
     let build_status = Command::new("cargo")
         .current_dir(&src)
         .args([
@@ -393,6 +402,7 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
     // 3) Save uploads external artifacts (excluding local leap-release & api-protocol)
     let saved = save_with_options(
         &src,
+        &manifest,
         &root,
         &target_dir,
         &build_env,
@@ -435,7 +445,17 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
     let heads_before = server.store.lock().unwrap().head_count;
     let gets_before = server.store.lock().unwrap().get_count;
     assert_eq!(
-        restore_with_options(&src, &root, &target_dir, &build_env, &cache_env, true, &[]).unwrap(),
+        restore_with_options(
+            &src,
+            &manifest,
+            &root,
+            &target_dir,
+            &build_env,
+            &cache_env,
+            true,
+            &[]
+        )
+        .unwrap(),
         CacheLookup::Hit(key.clone())
     );
     assert_eq!(server.store.lock().unwrap().head_count, heads_before);
@@ -449,8 +469,17 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
         "fn main() { println!(\"v2:{}:{}\", ext_dep::ext_value(), api_protocol::proto_tag()); }\n",
     )
     .unwrap();
-    let restored =
-        restore_with_options(&src, &root, &target_dir, &build_env, &cache_env, true, &[]).unwrap();
+    let restored = restore_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &cache_env,
+        true,
+        &[],
+    )
+    .unwrap();
     assert_eq!(restored, CacheLookup::Hit(key.clone()));
     let rebuild = Command::new("cargo")
         .current_dir(&src)
@@ -493,7 +522,7 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
         "[package]\nname = \"api-protocol\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    let next_key = compute_key_with_rustc(&src, &target_dir, &build_env, &vv).unwrap();
+    let next_key = compute_key_with_rustc(&src, &manifest, &target_dir, &build_env, &vv).unwrap();
     assert_ne!(next_key, key);
 
     // 7) Tampered cached payload for existing key is rejected and target stays clean
@@ -506,7 +535,71 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
     fs::create_dir_all(&target_dir).unwrap();
     server.store.lock().unwrap().corrupt_next_get = true;
     assert!(
-        restore_with_options(&src, &root, &target_dir, &build_env, &cache_env, true, &[]).is_err()
+        restore_with_options(
+            &src,
+            &manifest,
+            &root,
+            &target_dir,
+            &build_env,
+            &cache_env,
+            true,
+            &[]
+        )
+        .is_err()
     );
     assert!(!target_dir.join(KEY_MARKER_FILE).exists());
+}
+
+#[test]
+fn storage_config_fallback_applies_when_build_cache_var_missing_or_empty() {
+    let server = LoopbackS3Server::start();
+    let temp = tempfile::tempdir().unwrap();
+    let base = strip_verbatim(temp.path().canonicalize().unwrap());
+    let root = base.join("work");
+    fs::create_dir_all(&root).unwrap();
+    let (src, cli) = create_real_vendored_workspace(&base);
+    let manifest = cli.join("Cargo.toml");
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    let target_dir = root.join("native-target");
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let os_clean = leap_release_launcher::clean_environment(&std::env::vars().collect());
+    let mut build_env = os_clean.clone();
+    build_env.insert("HOME".into(), root.to_string_lossy().into_owned());
+    build_env.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+
+    let mut only_storage_env = os_clean.clone();
+    only_storage_env.insert("STORAGE_CONFIG".into(), server.storage_config_json());
+    let miss_when_unset = restore_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &only_storage_env,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(miss_when_unset, CacheLookup::Miss(_)));
+
+    let mut blank_primary_env = os_clean;
+    blank_primary_env.insert("BUILD_CACHE_STORAGE_CONFIG".into(), "   ".into());
+    blank_primary_env.insert("STORAGE_CONFIG".into(), server.storage_config_json());
+    let miss_when_blank = restore_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &blank_primary_env,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(miss_when_blank, CacheLookup::Miss(_)));
 }
