@@ -6,9 +6,11 @@ use std::{
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
+    thread,
     time::Duration,
 };
 const MAX_FILES: usize = 100_000;
+const GIT_TRANSIENT_RETRY_ATTEMPTS: usize = 3;
 #[derive(Debug)]
 pub struct Entry {
     pub mode: String,
@@ -17,6 +19,24 @@ pub struct Entry {
     pub path: String,
 }
 pub fn git(root: &Path, args: &[String], env: &Environment) -> Result<Vec<u8>> {
+    let timeout = Duration::from_secs(
+        if args
+            .iter()
+            .any(|a| matches!(a.as_str(), "fetch" | "submodule"))
+        {
+            900
+        } else {
+            30
+        },
+    );
+    git_with_timeout(root, args, env, timeout)
+}
+pub fn git_with_timeout(
+    root: &Path,
+    args: &[String],
+    env: &Environment,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let mut log = if let Some(path) = env.get("NATIVE_GIT_LOG") {
         let path = Path::new(path);
         let mut options = fs::OpenOptions::new();
@@ -44,6 +64,10 @@ pub fn git(root: &Path, args: &[String], env: &Environment) -> Result<Vec<u8>> {
         "-c".into(),
         "http.followRedirects=false".into(),
         "-c".into(),
+        "http.lowSpeedLimit=1000".into(),
+        "-c".into(),
+        "http.lowSpeedTime=60".into(),
+        "-c".into(),
         "protocol.allow=never".into(),
         "-c".into(),
         "protocol.https.allow=always".into(),
@@ -53,23 +77,29 @@ pub fn git(root: &Path, args: &[String], env: &Environment) -> Result<Vec<u8>> {
         "fetch.recurseSubmodules=false".into(),
     ];
     safe.extend_from_slice(args);
-    process::run(
-        Path::new("git"),
-        &safe,
-        root,
-        env,
-        Duration::from_secs(
-            if args
-                .iter()
-                .any(|a| matches!(a.as_str(), "fetch" | "submodule"))
-            {
-                900
-            } else {
-                30
-            },
-        ),
-        log.as_mut(),
-    )
+    process::run(Path::new("git"), &safe, root, env, timeout, log.as_mut())
+}
+pub fn git_retry(
+    root: &Path,
+    args: &[String],
+    env: &Environment,
+    per_attempt_timeout: Duration,
+    max_attempts: usize,
+) -> Result<Vec<u8>> {
+    let attempts = max_attempts.clamp(1, 5);
+    let mut last_err = "Git command failed";
+    for attempt in 1..=attempts {
+        match git_with_timeout(root, args, env, per_attempt_timeout) {
+            Ok(out) => return Ok(out),
+            Err(err) => {
+                last_err = err;
+                if attempt < attempts {
+                    thread::sleep(Duration::from_secs(attempt as u64));
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).into()).collect()
@@ -836,7 +866,7 @@ pub fn materialize_scoped(
             &strings(&["submodule", "sync", "--", &link.path]),
             env,
         )?;
-        git(
+        git_retry(
             root,
             &[
                 "-c".into(),
@@ -857,6 +887,8 @@ pub fn materialize_scoped(
                 link.path.clone(),
             ],
             &scoped,
+            Duration::from_secs(180),
+            GIT_TRANSIENT_RETRY_ATTEMPTS,
         )?;
     }
     verify(root, sha, env, false, 0)

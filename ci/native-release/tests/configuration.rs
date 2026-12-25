@@ -517,6 +517,10 @@ fn ssh_selection_and_key_decoding_are_bounded_scoped_and_do_not_accept_arguments
     )
     .unwrap();
     assert!(e["GIT_SSH_COMMAND"].contains("IdentityAgent=none"));
+    assert!(e["GIT_SSH_COMMAND"].contains("ControlMaster=no"));
+    assert!(e["GIT_SSH_COMMAND"].contains("TCPKeepAlive=yes"));
+    assert!(e["GIT_SSH_COMMAND"].contains("ServerAliveInterval=15"));
+    assert!(e["GIT_SSH_COMMAND"].contains("ServerAliveCountMax=3"));
     assert!(!e.contains_key("SOURCE_SUBMODULE_DEPLOY_KEY_BASE64"));
 }
 #[test]

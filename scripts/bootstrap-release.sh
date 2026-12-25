@@ -670,7 +670,7 @@ if [ -z "$BIN_PATH" ]; then
     LIB_FETCH_SPEC="refs/heads/${RELEASE_LIB_REF}"
   fi
 
-  LIB_SSH_CMD="ssh -F /dev/null -i '${BOOT_DIR}/lib_k' -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile='${BOOT_DIR}/lib_kh' -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ConnectTimeout=30"
+  LIB_SSH_CMD="ssh -F /dev/null -i '${BOOT_DIR}/lib_k' -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile='${BOOT_DIR}/lib_kh' -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o TCPKeepAlive=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=30"
 
   mkdir -p "$BOOT_DIR/lib" "$BOOT_DIR/cargo-home" "$BOOT_DIR/target"
   chmod 700 "$BOOT_DIR/lib" "$BOOT_DIR/cargo-home" "$BOOT_DIR/target"
@@ -683,7 +683,7 @@ if [ -z "$BIN_PATH" ]; then
     GIT_CONFIG_NOSYSTEM=1 \
     GIT_CONFIG_GLOBAL=/dev/null \
     GIT_SSH_COMMAND="$LIB_SSH_CMD" \
-    GIT_CONFIG_COUNT=6 \
+    GIT_CONFIG_COUNT=8 \
     GIT_CONFIG_KEY_0=protocol.allow \
     GIT_CONFIG_VALUE_0=never \
     GIT_CONFIG_KEY_1=protocol.ssh.allow \
@@ -696,10 +696,24 @@ if [ -z "$BIN_PATH" ]; then
     GIT_CONFIG_VALUE_4=false \
     GIT_CONFIG_KEY_5=transfer.fsckObjects \
     GIT_CONFIG_VALUE_5=true \
+    GIT_CONFIG_KEY_6=http.lowSpeedLimit \
+    GIT_CONFIG_VALUE_6=1000 \
+    GIT_CONFIG_KEY_7=http.lowSpeedTime \
+    GIT_CONFIG_VALUE_7=60 \
     /bin/bash -c '
       set -euo pipefail
       git init -q "$1"
-      git -C "$1" fetch --no-tags --depth=1 -- "$2" "$3"
+      attempt=1
+      while true; do
+        if git -C "$1" fetch --no-tags --depth=1 -- "$2" "$3"; then
+          break
+        fi
+        if [ "$attempt" -ge 3 ]; then
+          exit 1
+        fi
+        sleep "$attempt"
+        attempt=$((attempt + 1))
+      done
       resolved="$(git -C "$1" rev-parse --verify "FETCH_HEAD^{commit}")"
       printf "%s\n" "$resolved" > "$4"
       git -C "$1" ls-tree -r FETCH_HEAD > "$5"
