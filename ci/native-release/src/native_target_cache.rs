@@ -210,10 +210,11 @@ pub fn compute_key_with_rustc(
     for rel in [
         "tools/release-cli/Cargo.toml",
         "tools/release-cli/Cargo.lock",
-        "api/crates/api-protocol/Cargo.toml",
     ] {
         hash_file_or_absent(&mut hasher, rel, &src.join(rel))?;
     }
+    let mut manifests_to_scan = BTreeSet::new();
+    manifests_to_scan.insert(PathBuf::from("tools/release-cli/Cargo.toml"));
     let tools_dir = src.join("tools");
     if let Ok(meta) = fs::symlink_metadata(&tools_dir)
         && meta.is_dir()
@@ -233,16 +234,115 @@ pub fn compute_key_with_rustc(
             hash_file_or_absent(
                 &mut hasher,
                 &label,
-                &tools_dir.join(name).join("Cargo.toml"),
+                &tools_dir.join(&name).join("Cargo.toml"),
             )?;
+            manifests_to_scan.insert(PathBuf::from(label));
         }
     }
+    hash_referenced_local_manifests(&mut hasher, src, &manifests_to_scan)?;
     Ok(format!(
         "native-target-cache/v1/{}-{}/leap-release/{:x}.tar.gz",
         std::env::consts::OS,
         std::env::consts::ARCH,
         hasher.finalize()
     ))
+}
+
+/// Discovers relative `path = "..."` crate manifests referenced by bootstrap
+/// manifests so cache keys invalidate whenever any local path dependency's
+/// `Cargo.toml` changes, without hardcoding private repository paths.
+fn hash_referenced_local_manifests(
+    hasher: &mut Sha256,
+    src: &Path,
+    roots: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    let Ok(canonical_src) = fs::canonicalize(src) else {
+        return Ok(());
+    };
+    let mut visited = BTreeSet::new();
+    let mut queue: Vec<PathBuf> = roots.iter().cloned().collect();
+    let mut extra_manifests = BTreeSet::new();
+    while let Some(rel) = queue.pop() {
+        if !visited.insert(rel.clone()) {
+            continue;
+        }
+        let abs = src.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || guards::reparse(&meta) || meta.len() > MAX_INPUT_BYTES {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&abs) else {
+            continue;
+        };
+        let Some(parent) = abs.parent() else {
+            continue;
+        };
+        for dep_rel in extract_toml_path_values(&text) {
+            let candidate = parent.join(&dep_rel).join("Cargo.toml");
+            let Ok(canon) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            let Ok(within_src) = canon.strip_prefix(&canonical_src) else {
+                continue;
+            };
+            let norm = within_src.to_path_buf();
+            if !roots.contains(&norm) && extra_manifests.insert(norm.clone()) {
+                queue.push(norm);
+            }
+        }
+    }
+    for rel in extra_manifests {
+        let label = rel.to_string_lossy().replace('\\', "/");
+        hash_file_or_absent(hasher, &label, &src.join(&rel))?;
+    }
+    Ok(())
+}
+
+fn extract_toml_path_values(content: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.split('#').next().unwrap_or("");
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i + 4 < bytes.len() {
+            if &bytes[i..i + 4] == b"path"
+                && (i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'-'))
+            {
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1;
+                        let start = j;
+                        while j < bytes.len() && bytes[j] != b'"' {
+                            j += 1;
+                        }
+                        if j < bytes.len()
+                            && let Ok(val) = std::str::from_utf8(&bytes[start..j])
+                            && !val.is_empty()
+                        {
+                            paths.push(val.to_owned());
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    paths
 }
 
 fn resolve_s3_client(cache_env: &Environment, allow_loopback_http: bool) -> Option<S3Client> {
