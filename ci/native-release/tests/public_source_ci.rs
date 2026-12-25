@@ -1125,7 +1125,7 @@ fn sharded_34_cell_approval_and_report_require_complete_approved_partitions() {
             stage_receipts.push((req, r));
         }
     }
-    assert_eq!(requests.len(), 34);
+    assert_eq!(requests.len(), 40);
 
     let sharded_approval_val = json!({
         "schema": "leapterm.source-ci.approval.v1",

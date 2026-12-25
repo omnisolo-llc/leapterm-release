@@ -3,8 +3,8 @@
 use crate::{
     Environment, Result,
     direct_storage::{
-        CurlResponse, MAX_DIAGNOSTICS, curl_request, key_parts, sha256_file, sha256_hex,
-        single_header, valid_hex64,
+        CurlResponse, MAX_DIAGNOSTICS, curl_request, curl_request_to_file, key_parts, sha256_file,
+        sha256_hex, single_header, valid_hex64,
     },
 };
 use serde_json::Value;
@@ -271,19 +271,50 @@ impl S3Client {
         payload_sha256: &str,
         max_body: usize,
     ) -> Result<CurlResponse> {
+        self.send_with_output(
+            env,
+            work,
+            method,
+            key,
+            extra,
+            upload_file,
+            payload_sha256,
+            None,
+            max_body as u64,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_with_output(
+        &self,
+        env: &Environment,
+        work: &Path,
+        method: &str,
+        key: &str,
+        extra: &BTreeMap<String, String>,
+        upload_file: Option<&Path>,
+        payload_sha256: &str,
+        output_file: Option<&Path>,
+        max_body: u64,
+    ) -> Result<CurlResponse> {
         let (uri, url) = self.canonical_uri_and_url(key)?;
         for attempt in 0..3u64 {
             let headers = self.sign(method, &uri, extra, payload_sha256)?;
-            match curl_request(
-                env,
-                work,
-                method,
-                &url,
-                &headers,
-                upload_file,
-                None,
-                max_body,
-            ) {
+            let outcome = if let Some(dest) = output_file {
+                curl_request_to_file(env, work, method, &url, &headers, dest, max_body)
+            } else {
+                curl_request(
+                    env,
+                    work,
+                    method,
+                    &url,
+                    &headers,
+                    upload_file,
+                    None,
+                    usize::try_from(max_body).map_err(|_| "Private S3 response bound invalid")?,
+                )
+            };
+            match outcome {
                 Ok(resp) => {
                     if (resp.status >= 500 || resp.status == 429) && attempt < 2 {
                         std::thread::sleep(Duration::from_millis(150 * (attempt + 1)));
@@ -304,6 +335,13 @@ impl S3Client {
     }
 
     fn parse_meta(headers: &BTreeMap<String, Vec<String>>) -> Result<(u64, String)> {
+        Self::parse_meta_bounded(headers, MAX_DIAGNOSTICS)
+    }
+
+    fn parse_meta_bounded(
+        headers: &BTreeMap<String, Vec<String>>,
+        max_bytes: u64,
+    ) -> Result<(u64, String)> {
         let len_str = single_header(headers, "content-length")?;
         if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err("Invalid S3 content-length header");
@@ -312,7 +350,7 @@ impl S3Client {
             .parse::<u64>()
             .map_err(|_| "Invalid S3 content-length header")?;
         let hash = single_header(headers, "x-amz-meta-sha256")?;
-        if len > MAX_DIAGNOSTICS || !valid_hex64(hash) {
+        if len > max_bytes || !valid_hex64(hash) {
             return Err("Invalid S3 object metadata");
         }
         Ok((len, hash.to_owned()))
@@ -324,6 +362,16 @@ impl S3Client {
         work: &Path,
         key: &str,
     ) -> Result<Option<(u64, String)>> {
+        self.head_bounded(env, work, key, MAX_DIAGNOSTICS)
+    }
+
+    pub(crate) fn head_bounded(
+        &self,
+        env: &Environment,
+        work: &Path,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Option<(u64, String)>> {
         let empty = sha256_hex(&[]);
         let resp = self.send(env, work, "HEAD", key, &BTreeMap::new(), None, &empty, 4096)?;
         if resp.status == 404 {
@@ -332,7 +380,7 @@ impl S3Client {
         if resp.status != 200 {
             return Err("Private S3 HEAD failed");
         }
-        Ok(Some(Self::parse_meta(&resp.headers)?))
+        Ok(Some(Self::parse_meta_bounded(&resp.headers, max_bytes)?))
     }
 
     pub(crate) fn get_bytes(
@@ -364,6 +412,50 @@ impl S3Client {
             return Err("Private S3 object verification failed");
         }
         Ok(resp.body)
+    }
+
+    pub(crate) fn get_file_to_path(
+        &self,
+        env: &Environment,
+        work: &Path,
+        key: &str,
+        dest: &Path,
+        expected_sha256: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<(u64, String)> {
+        let empty = sha256_hex(&[]);
+        let resp = self.send_with_output(
+            env,
+            work,
+            "GET",
+            key,
+            &BTreeMap::new(),
+            None,
+            &empty,
+            Some(dest),
+            max_bytes,
+        )?;
+        if resp.status != 200 {
+            let _ = std::fs::remove_file(dest);
+            return Err("Private S3 GET failed");
+        }
+        let Ok((len, meta_hash)) = Self::parse_meta_bounded(&resp.headers, max_bytes) else {
+            let _ = std::fs::remove_file(dest);
+            return Err("Invalid S3 object metadata");
+        };
+        if expected_sha256.is_some_and(|want| want != meta_hash) {
+            let _ = std::fs::remove_file(dest);
+            return Err("Private S3 object verification failed");
+        }
+        let Ok((actual_hash, actual_len)) = sha256_file(dest, max_bytes) else {
+            let _ = std::fs::remove_file(dest);
+            return Err("Private S3 object verification failed");
+        };
+        if actual_len != len || actual_hash != meta_hash {
+            let _ = std::fs::remove_file(dest);
+            return Err("Private S3 object verification failed");
+        }
+        Ok((actual_len, actual_hash))
     }
 
     pub(crate) fn put_immutable(
@@ -404,6 +496,56 @@ impl S3Client {
         }
         let body = self.get_bytes(env, work, key, size as usize)?;
         if body.len() as u64 != size || sha256_hex(&body) != hash {
+            return Err("Private S3 upload readback mismatch");
+        }
+        Ok(hash)
+    }
+
+    pub(crate) fn put_file_immutable(
+        &self,
+        env: &Environment,
+        work: &Path,
+        key: &str,
+        path: &Path,
+        content_type: &str,
+        max_bytes: u64,
+    ) -> Result<String> {
+        let (hash, size) = sha256_file(path, max_bytes)?;
+        if let Some((existing_len, existing_hash)) = self.head_bounded(env, work, key, max_bytes)? {
+            if existing_len != size || existing_hash != hash {
+                return Err("Conflicting immutable S3 object exists");
+            }
+            let readback = tempfile::NamedTempFile::new_in(work)
+                .map_err(|_| "Private S3 readback scratch unavailable")?;
+            let (rb_len, rb_hash) =
+                self.get_file_to_path(env, work, key, readback.path(), Some(&hash), max_bytes)?;
+            if rb_len != size || rb_hash != hash {
+                return Err("Immutable S3 readback mismatch");
+            }
+            return Ok(hash);
+        }
+        let extra = BTreeMap::from([
+            ("cache-control".into(), "no-store".into()),
+            ("content-length".into(), size.to_string()),
+            ("content-type".into(), content_type.into()),
+            ("if-none-match".into(), "*".into()),
+            ("x-amz-meta-sha256".into(), hash.clone()),
+        ]);
+        let resp = self.send(env, work, "PUT", key, &extra, Some(path), &hash, 65536)?;
+        if !((200..300).contains(&resp.status) || resp.status == 412) {
+            return Err("Private S3 PUT failed");
+        }
+        let Some((head_len, head_hash)) = self.head_bounded(env, work, key, max_bytes)? else {
+            return Err("Private S3 upload missing on readback");
+        };
+        if head_len != size || head_hash != hash {
+            return Err("Private S3 upload metadata mismatch");
+        }
+        let readback = tempfile::NamedTempFile::new_in(work)
+            .map_err(|_| "Private S3 readback scratch unavailable")?;
+        let (rb_len, rb_hash) =
+            self.get_file_to_path(env, work, key, readback.path(), Some(&hash), max_bytes)?;
+        if rb_len != size || rb_hash != hash {
             return Err("Private S3 upload readback mismatch");
         }
         Ok(hash)

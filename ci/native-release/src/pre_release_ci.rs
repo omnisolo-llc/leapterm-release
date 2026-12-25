@@ -297,6 +297,16 @@ pub fn trusted_ci_cache_environment(
     Some(cache_env)
 }
 
+fn native_target_cache_env(env: &Environment) -> Environment {
+    let mut cache_env = clean_environment(env);
+    for key in ["BUILD_CACHE_STORAGE_CONFIG", "STORAGE_CONFIG"] {
+        if let Some(value) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cache_env.insert(key.into(), value.to_owned());
+        }
+    }
+    cache_env
+}
+
 fn summarize_cache_counts(output: &[u8], first_key: &str, second_key: &str) -> Option<(u64, u64)> {
     let parsed = crate::json::parse(output).ok()?;
     let a = parsed.get(first_key)?.as_u64()?;
@@ -329,6 +339,81 @@ fn create_private_scratch(
     let src = root.join("source");
     launch::directory(&src)?;
     Ok((scratch, root, src))
+}
+
+pub struct DeterministicScratch(PathBuf);
+
+impl DeterministicScratch {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for DeterministicScratch {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.0)
+            && meta.is_dir()
+            && !guards::reparse(&meta)
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Create a deterministic non-symlink scratch directory `$RUNNER_TEMP/<name>`
+/// with private `0o700` permissions and clean it on drop. Used by pre-release
+/// CI stages so `source` paths stay stable across runs for Cargo caching.
+pub fn create_deterministic_ci_scratch(
+    env: &Environment,
+    name: &str,
+) -> Result<(DeterministicScratch, PathBuf, PathBuf)> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Invalid pre-release CI scratch name");
+    }
+    let runner_raw = PathBuf::from(required(env, "RUNNER_TEMP")?);
+    let runner_meta = fs::symlink_metadata(&runner_raw)
+        .map_err(|_| "Pre-release CI runner directory unavailable")?;
+    if !runner_meta.is_dir() || guards::reparse(&runner_meta) {
+        return Err("Pre-release CI runner directory unsafe");
+    }
+    let runner = runner_raw
+        .canonicalize()
+        .map_err(|_| "Pre-release CI runner directory unavailable")?;
+    guards::directory(&runner)?;
+
+    let scratch_path = runner.join(name);
+    match fs::symlink_metadata(&scratch_path) {
+        Ok(meta) => {
+            if !meta.is_dir() || guards::reparse(&meta) {
+                return Err("Pre-existing pre-release CI workspace is unsafe");
+            }
+            fs::remove_dir_all(&scratch_path)
+                .map_err(|_| "Cannot reset pre-release CI workspace")?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("Cannot inspect pre-release CI workspace"),
+    }
+    fs::create_dir(&scratch_path).map_err(|_| "Private pre-release CI workspace unavailable")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&scratch_path, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "Cannot secure pre-release CI workspace")?;
+    }
+    let root = scratch_path
+        .canonicalize()
+        .map_err(|_| "Private pre-release CI workspace unavailable")?;
+    if root != runner.join(name) {
+        return Err("Pre-release CI workspace resolved unexpectedly");
+    }
+    guards::directory(&root)?;
+    let src = root.join("source");
+    launch::directory(&src)?;
+    Ok((DeterministicScratch(root.clone()), root, src))
 }
 
 /// Resolve the exact `main` source SHA (or verified ancestor override),
@@ -364,8 +449,16 @@ pub fn resolve_nightly_source(env: &Environment) -> Result<()> {
         let predecessor_sha =
             predecessor.ok_or("Predecessor commit missing for agent-lifecycle stage")?;
         let parent = strip_checkout_credentials(env);
-        let (binary, build_env) =
-            launch::build_release_cli(&src, &root, &parent, &source_sha, true, &mut bootstrap)?;
+        let cache_env = native_target_cache_env(env);
+        let (binary, build_env) = launch::build_release_cli(
+            &src,
+            &root,
+            &parent,
+            &cache_env,
+            &source_sha,
+            true,
+            &mut bootstrap,
+        )?;
         let mut helper_env = clean_environment(&parent);
         for key in ["HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME"] {
             if let Some(value) = build_env.get(key) {
@@ -518,7 +611,7 @@ pub fn stage_requires_full_history(stage: &str) -> bool {
 pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
     let (request, catalog_sha256) = build_stage_request(env)?;
     audit_nightly_workflow()?;
-    let (_scratch, root, src) = create_private_scratch(env, "n-")?;
+    let (_scratch, root, src) = create_deterministic_ci_scratch(env, "n-ci")?;
     let mut bootstrap = launch::private_file(&root.join("bootstrap.log"), b"")?;
     launch::private_file(&root.join("task.log"), b"")?;
 
@@ -554,10 +647,12 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
                 predecessor.into(),
             );
         }
+        let cache_env = native_target_cache_env(env);
         let (binary, build_env) = launch::build_release_cli(
             &src,
             &root,
             &parent,
+            &cache_env,
             &request.identity.source_sha,
             true,
             &mut bootstrap,
