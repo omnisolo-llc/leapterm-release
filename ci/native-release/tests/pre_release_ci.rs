@@ -149,8 +149,8 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
 
     // Approved shard configurations pass; unapproved or out-of-range shards fail closed.
     for (stage, idx, count) in [
-        ("flutter-vm", "0", "4"),
-        ("flutter-vm", "3", "4"),
+        ("flutter-vm", "0", "6"),
+        ("flutter-vm", "5", "6"),
         ("rust", "0", "3"),
         ("rust", "1", "3"),
         ("rust", "2", "3"),
@@ -175,7 +175,7 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
         ("source", "0", "2"),
         ("rust", "3", "3"),
         ("rust", "0", "4"),
-        ("flutter-vm", "4", "4"),
+        ("flutter-vm", "6", "6"),
         ("worker", "0", "3"),
         ("packaging", "2", "2"),
         ("packaging", "0", "3"),
@@ -430,11 +430,11 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 23 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    // Verify all 25 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
     let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
-    assert_eq!(strategy["max-parallel"].as_u64(), Some(23));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(25));
     let include = strategy["matrix"]["include"].as_sequence().unwrap();
-    assert_eq!(include.len(), 23);
+    assert_eq!(include.len(), 25);
     let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
         std::collections::BTreeMap::new();
     let mut scopes = BTreeSet::new();
@@ -467,7 +467,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
             "incomplete shard partition for {stage}"
         );
     }
-    assert_eq!(stage_shards["flutter-vm"].0, 4);
+    assert_eq!(stage_shards["flutter-vm"].0, 6);
     assert_eq!(stage_shards["flutter-browser"].0, 3);
     assert_eq!(stage_shards["rust"].0, 3);
     assert_eq!(stage_shards["worker"].0, 2);
