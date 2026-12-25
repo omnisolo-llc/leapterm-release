@@ -183,7 +183,7 @@ fn handle_conn(
 fn create_real_vendored_workspace(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let src = root.join("source");
     let vendor_ext = src.join("vendor/ext-dep");
-    let local_proto = src.join("api/crates/api-protocol");
+    let local_proto = src.join("local-deps/local-proto");
     let cli = src.join("tools/release-cli");
     fs::create_dir_all(vendor_ext.join("src")).unwrap();
     fs::create_dir_all(local_proto.join("src")).unwrap();
@@ -226,7 +226,7 @@ fn create_real_vendored_workspace(root: &Path) -> (std::path::PathBuf, std::path
 
     fs::write(
         cli.join("Cargo.toml"),
-        "[package]\nname = \"leap-release\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\next-dep = \"0.1.0\"\napi-protocol = { path = \"../../api/crates/api-protocol\" }\n",
+        "[package]\nname = \"leap-release\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\next-dep = \"0.1.0\"\napi-protocol = { path = \"../../local-deps/local-proto\" }\n",
     )
     .unwrap();
     fs::write(
@@ -489,7 +489,7 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
 
     // 6) Modifying local manifest invalidates cache key
     fs::write(
-        src.join("api/crates/api-protocol/Cargo.toml"),
+        src.join("local-deps/local-proto/Cargo.toml"),
         "[package]\nname = \"api-protocol\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
     )
     .unwrap();
@@ -498,7 +498,7 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
 
     // 7) Tampered cached payload for existing key is rejected and target stays clean
     fs::write(
-        src.join("api/crates/api-protocol/Cargo.toml"),
+        src.join("local-deps/local-proto/Cargo.toml"),
         "[package]\nname = \"api-protocol\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
