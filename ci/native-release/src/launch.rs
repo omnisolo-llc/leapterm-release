@@ -1023,7 +1023,7 @@ fn run_windows_sdk(
 ) -> Result<()> {
     let checkout = clean_environment(env);
     let (binary, build_env) =
-        build_release_cli(src, root, env, &request.source_sha, true, bootstrap)?;
+        build_release_cli(src, root, env, env, &request.source_sha, true, bootstrap)?;
     let runner = PathBuf::from(required(env, "RUNNER_TEMP")?)
         .canonicalize()
         .map_err(|_| "SDK runner directory invalid")?;
@@ -1184,6 +1184,7 @@ pub(crate) fn build_release_cli(
     src: &Path,
     root: &Path,
     env: &Environment,
+    cache_env: &Environment,
     source_sha: &str,
     skip_tool_tests: bool,
     bootstrap: &mut fs::File,
@@ -1208,15 +1209,19 @@ pub(crate) fn build_release_cli(
     if !rustup.is_absolute() {
         return Err("Rust toolchain location unavailable");
     }
-    for (name, part) in [
-        ("HOME", "build-home"),
-        ("CARGO_HOME", "cargo-home"),
-        ("CARGO_TARGET_DIR", "native-target"),
-    ] {
-        let location = root.join(part);
-        directory(&location)?;
-        build.insert(name.into(), location.to_string_lossy().into_owned());
-    }
+    let build_home = root.join("build-home");
+    directory(&build_home)?;
+    build.insert("HOME".into(), build_home.to_string_lossy().into_owned());
+    let cargo_home = crate::native_target_cache::resolve_native_cargo_home(root, env)?;
+    build.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+    let target_dir = crate::native_target_cache::resolve_native_target_dir(root, env)?;
+    build.insert(
+        "CARGO_TARGET_DIR".into(),
+        target_dir.to_string_lossy().into_owned(),
+    );
     build.insert("RUSTUP_HOME".into(), rustup.to_string_lossy().into_owned());
     let cargo_jobs = env
         .get("CARGO_BUILD_JOBS")
@@ -1241,7 +1246,7 @@ pub(crate) fn build_release_cli(
     } else {
         "leap-release"
     };
-    let binary = root.join("native-target/release").join(binary_name);
+    let binary = target_dir.join("release").join(binary_name);
     ensure_pinned_rust_toolchain(root, &build, bootstrap)?;
     if !skip_tool_tests {
         println!("Native release phase: native-tool-tests");
@@ -1260,6 +1265,8 @@ pub(crate) fn build_release_cli(
             Some(bootstrap),
         )?;
     }
+    let cache_lookup =
+        crate::native_target_cache::restore(src, root, &target_dir, &build, cache_env);
     println!("Native release phase: native-tool-build");
     process::run(
         Path::new("cargo"),
@@ -1281,6 +1288,9 @@ pub(crate) fn build_release_cli(
     source::verify(src, source_sha, &checkout, false, 0)?;
     if !fs::symlink_metadata(&binary).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
         return Err("Native release executable missing");
+    }
+    if let Ok(crate::native_target_cache::CacheLookup::Miss(ref key)) = cache_lookup {
+        let _ = crate::native_target_cache::save(src, root, &target_dir, &build, cache_env, key);
     }
     Ok((binary, build))
 }
@@ -1440,15 +1450,19 @@ fn build_native_stage(
     if !rustup.is_absolute() {
         return Err("Rust toolchain location unavailable");
     }
-    for (name, part) in [
-        ("HOME", "build-home"),
-        ("CARGO_HOME", "cargo-home"),
-        ("CARGO_TARGET_DIR", "native-target"),
-    ] {
-        let location = root.join(part);
-        directory(&location)?;
-        build.insert(name.into(), location.to_string_lossy().into_owned());
-    }
+    let build_home = root.join("build-home");
+    directory(&build_home)?;
+    build.insert("HOME".into(), build_home.to_string_lossy().into_owned());
+    let cargo_home = crate::native_target_cache::resolve_native_cargo_home(root, env)?;
+    build.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+    let target_dir = crate::native_target_cache::resolve_native_target_dir(root, env)?;
+    build.insert(
+        "CARGO_TARGET_DIR".into(),
+        target_dir.to_string_lossy().into_owned(),
+    );
     build.insert("RUSTUP_HOME".into(), rustup.to_string_lossy().into_owned());
     let cargo_jobs = env
         .get("CARGO_BUILD_JOBS")
@@ -1493,7 +1507,7 @@ fn build_native_stage(
     } else {
         "leap-release"
     };
-    let binary = root.join("native-target/release").join(binary_name);
+    let binary = target_dir.join("release").join(binary_name);
     ensure_pinned_rust_toolchain(root, &build, bootstrap)?;
     if !skip_tool_tests {
         println!("Native release phase: native-tool-tests");
@@ -1512,6 +1526,7 @@ fn build_native_stage(
             Some(bootstrap),
         )?;
     }
+    let cache_lookup = crate::native_target_cache::restore(src, root, &target_dir, &build, env);
     println!("Native release phase: native-tool-build");
     process::run(
         Path::new("cargo"),
@@ -1535,6 +1550,9 @@ fn build_native_stage(
     directory(&work)?;
     if !fs::symlink_metadata(&binary).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
         return Err("Native release executable missing");
+    }
+    if let Ok(crate::native_target_cache::CacheLookup::Miss(ref key)) = cache_lookup {
+        let _ = crate::native_target_cache::save(src, root, &target_dir, &build, env, key);
     }
     #[cfg(unix)]
     {

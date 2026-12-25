@@ -8,6 +8,7 @@ pub mod hosted_inputs;
 pub mod input;
 pub mod json;
 pub mod launch;
+pub mod native_target_cache;
 pub mod pre_release_ci;
 pub mod prerequisites;
 pub mod process;

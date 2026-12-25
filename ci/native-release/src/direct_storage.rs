@@ -149,6 +149,54 @@ pub(crate) fn curl_request(
     post_file: Option<&Path>,
     max_body: usize,
 ) -> Result<CurlResponse> {
+    curl_request_inner(
+        env,
+        work,
+        method,
+        url,
+        headers,
+        upload_file,
+        post_file,
+        None,
+        max_body as u64,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn curl_request_to_file(
+    env: &Environment,
+    work: &Path,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    output_file: &Path,
+    max_body: u64,
+) -> Result<CurlResponse> {
+    curl_request_inner(
+        env,
+        work,
+        method,
+        url,
+        headers,
+        None,
+        None,
+        Some(output_file),
+        max_body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn curl_request_inner(
+    env: &Environment,
+    work: &Path,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    upload_file: Option<&Path>,
+    post_file: Option<&Path>,
+    output_file: Option<&Path>,
+    max_body: u64,
+) -> Result<CurlResponse> {
     let cfg_file =
         tempfile::NamedTempFile::new_in(work).map_err(|_| "HTTP transport scratch unavailable")?;
     #[cfg(unix)]
@@ -170,6 +218,12 @@ pub(crate) fn curl_request(
         tempfile::NamedTempFile::new_in(work).map_err(|_| "HTTP header capture unavailable")?;
     let body_file =
         tempfile::NamedTempFile::new_in(work).map_err(|_| "HTTP body capture unavailable")?;
+    let large_transfer = max_body > MAX_DIAGNOSTICS
+        || upload_file
+            .and_then(|p| fs::metadata(p).ok())
+            .is_some_and(|m| m.len() > MAX_DIAGNOSTICS);
+    let max_time_arg = if large_transfer { "240" } else { "120" };
+    let process_timeout = Duration::from_secs(if large_transfer { 270 } else { 150 });
 
     let mut args = vec![
         "-sS".into(),
@@ -180,7 +234,7 @@ pub(crate) fn curl_request(
         "--connect-timeout".into(),
         "15".into(),
         "--max-time".into(),
-        "120".into(),
+        max_time_arg.into(),
         "-K".into(),
         cfg_file.path().to_string_lossy().into_owned(),
         "-D".into(),
@@ -207,15 +261,8 @@ pub(crate) fn curl_request(
     args.push(url.into());
 
     let safe = clean_environment(env);
-    let out = process::run(
-        Path::new("curl"),
-        &args,
-        work,
-        &safe,
-        Duration::from_secs(150),
-        None,
-    )
-    .map_err(|_| "Private storage HTTP request failed")?;
+    let out = process::run(Path::new("curl"), &args, work, &safe, process_timeout, None)
+        .map_err(|_| "Private storage HTTP request failed")?;
     let status = std::str::from_utf8(&out)
         .map_err(|_| "Invalid HTTP status output")?
         .trim()
@@ -238,10 +285,34 @@ pub(crate) fn curl_request(
         }
     }
     let meta = fs::metadata(body_file.path()).map_err(|_| "HTTP response body unreadable")?;
-    if meta.len() as usize > max_body {
+    if meta.len() > max_body {
         return Err("Private storage response exceeds bound");
     }
-    let body = fs::read(body_file.path()).map_err(|_| "HTTP response body unreadable")?;
+    let body = if let Some(dest) = output_file {
+        if let Some(parent) = dest.parent()
+            && !parent.exists()
+        {
+            return Err("Private storage output directory unavailable");
+        }
+        if status == 200 {
+            let mut src_file =
+                fs::File::open(body_file.path()).map_err(|_| "HTTP response body unreadable")?;
+            let mut dst_file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dest)
+                .map_err(|_| "Private storage output write failed")?;
+            std::io::copy(&mut src_file, &mut dst_file)
+                .map_err(|_| "Private storage output write failed")?;
+            dst_file
+                .sync_all()
+                .map_err(|_| "Private storage output sync failed")?;
+        }
+        Vec::new()
+    } else {
+        fs::read(body_file.path()).map_err(|_| "HTTP response body unreadable")?
+    };
     Ok(CurlResponse {
         status,
         headers: parsed_headers,

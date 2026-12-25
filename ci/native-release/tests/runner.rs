@@ -733,3 +733,82 @@ fn public_toolchain_cache_env_forwards_only_canonical_non_symlink_paths() {
         );
     }
 }
+
+#[test]
+fn runner_temp_reuses_native_target_dir_across_sequential_steps_when_hosted() {
+    let fixture = Fixture::new();
+    let cli = r#"fn main() {
+        use std::{env,fs,path::Path};
+        let args:Vec<_>=env::args().skip(1).collect();
+        fs::write(Path::new(&args[4]).join("ran"), &args[0]).unwrap();
+    }"#;
+    fs::write(fixture.source.join("tools/release-cli/src/main.rs"), cli).unwrap();
+    git(&fixture.source, &["add", "tools/release-cli/src/main.rs"]);
+    git(&fixture.source, &["commit", "-qm", "hosted reuse cli"]);
+    let head = git(&fixture.source, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.source,
+        &[
+            "config",
+            "submodule.leapterm-release.url",
+            leap_release_launcher::source::PUBLIC_URL,
+        ],
+    );
+    git(
+        &fixture.source.join("leapterm-release"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            leap_release_launcher::source::PUBLIC_URL,
+        ],
+    );
+    let mut env = fixture.env.clone();
+    env.insert("RUNNER_OS".into(), "Linux".into());
+    env.insert("RUNNER_ARCH".into(), "X64".into());
+    env.insert("RELEASE_TARGET".into(), "linux".into());
+    env.insert("RESOLVED_SOURCE_SHA".into(), head.clone());
+    let req = leap_release_launcher::input::Request::parse(
+        &json!({
+            "build_only": false,
+            "source_sha": head,
+            "version": "1.2.3",
+            "build_number": "42",
+            "ios_action": "upload",
+            "verified_pre_release_ci": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let leaf = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let shared_target = fixture.runner.join("leap-native-release-target").join(leaf);
+    let bin_path = shared_target.join("release").join(if cfg!(windows) {
+        "leap-release.exe"
+    } else {
+        "leap-release"
+    });
+    for i in 0..2 {
+        let root = tempfile::tempdir_in(&fixture.runner).unwrap();
+        fs::write(root.path().join("task.log"), b"").unwrap();
+        let mut log = fs::File::create(root.path().join("bootstrap.log")).unwrap();
+        leap_release_launcher::launch::build_and_dispatch(
+            &fixture.source,
+            root.path(),
+            &env,
+            &req,
+            "verify-build",
+            &mut log,
+        )
+        .unwrap_or_else(|e| panic!("iteration {i} failed: {e}"));
+        assert!(bin_path.is_file(), "shared target binary must persist");
+        assert_eq!(
+            fs::read_to_string(root.path().join("release-work/ran")).unwrap(),
+            "verify-build"
+        );
+    }
+    let cargo_log = fs::read_to_string(fixture._temp.path().join("cargo-fixture.log")).unwrap();
+    assert!(
+        !cargo_log.contains("Compiling leap-release"),
+        "second sequential step in same job should reuse warm binary: {cargo_log}"
+    );
+}
