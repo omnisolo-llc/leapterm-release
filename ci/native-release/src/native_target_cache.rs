@@ -177,8 +177,18 @@ pub fn read_rustc_vv(root: &Path, build_env: &Environment, args: &[&str]) -> Res
     Ok(out)
 }
 
+fn normalized_src_relative(canon_src: &Path, path: &Path) -> Result<(PathBuf, String)> {
+    let canon = fs::canonicalize(path).map_err(|_| "Cannot canonicalize native cache manifest")?;
+    let rel = canon
+        .strip_prefix(canon_src)
+        .map_err(|_| "Manifest escapes source tree")?;
+    let label = rel.to_string_lossy().replace('\\', "/");
+    Ok((rel.to_path_buf(), label))
+}
+
 pub fn compute_key_with_rustc(
     src: &Path,
+    manifest: &Path,
     target_dir: &Path,
     build_env: &Environment,
     rustc_vv: &[u8],
@@ -207,36 +217,58 @@ pub fn compute_key_with_rustc(
     );
     append_field(&mut hasher, "rustc_vv", rustc_vv);
 
-    for rel in [
-        "tools/release-cli/Cargo.toml",
-        "tools/release-cli/Cargo.lock",
-    ] {
-        hash_file_or_absent(&mut hasher, rel, &src.join(rel))?;
-    }
+    let canon_src =
+        fs::canonicalize(src).map_err(|_| "Cannot resolve source directory for cache key")?;
+    let (manifest_rel, manifest_label) = normalized_src_relative(&canon_src, manifest)?;
+    let manifest_dir = manifest
+        .parent()
+        .ok_or("Manifest missing parent directory for native target cache")?;
+    let lock_path = manifest_dir.join("Cargo.lock");
+    let lock_label = match normalized_src_relative(&canon_src, &lock_path) {
+        Ok((_, label)) => label,
+        Err(_) => manifest_label.replacen("Cargo.toml", "Cargo.lock", 1),
+    };
+    hash_file_or_absent(&mut hasher, &manifest_label, manifest)?;
+    hash_file_or_absent(&mut hasher, &lock_label, &lock_path)?;
+
     let mut manifests_to_scan = BTreeSet::new();
-    manifests_to_scan.insert(PathBuf::from("tools/release-cli/Cargo.toml"));
-    let tools_dir = src.join("tools");
-    if let Ok(meta) = fs::symlink_metadata(&tools_dir)
-        && meta.is_dir()
-        && !guards::reparse(&meta)
+    manifests_to_scan.insert(manifest_rel);
+    if let Some(group_dir) = manifest_dir.parent()
+        && let Ok(canon_group) = fs::canonicalize(group_dir)
+        && canon_group.starts_with(&canon_src)
+        && canon_group != canon_src
+        && let Ok(group_rel) = canon_group.strip_prefix(&canon_src)
     {
-        let mut names = BTreeSet::new();
-        for entry in fs::read_dir(&tools_dir).map_err(|_| "Cannot inspect tools manifests")? {
-            let entry = entry.map_err(|_| "Cannot read tools entry")?;
-            if fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && !guards::reparse(&m))
-                && let Some(name) = entry.file_name().to_str()
+        let group_prefix = group_rel.to_string_lossy().replace('\\', "/");
+        if let Ok(meta) = fs::symlink_metadata(&canon_group)
+            && meta.is_dir()
+            && !guards::reparse(&meta)
+        {
+            let mut names = BTreeSet::new();
+            for entry in
+                fs::read_dir(&canon_group).map_err(|_| "Cannot inspect sibling manifests")?
             {
-                names.insert(name.to_owned());
+                let entry = entry.map_err(|_| "Cannot read sibling manifest entry")?;
+                if fs::symlink_metadata(entry.path())
+                    .is_ok_and(|m| m.is_dir() && !guards::reparse(&m))
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    names.insert(name.to_owned());
+                }
             }
-        }
-        for name in names {
-            let label = format!("tools/{name}/Cargo.toml");
-            hash_file_or_absent(
-                &mut hasher,
-                &label,
-                &tools_dir.join(&name).join("Cargo.toml"),
-            )?;
-            manifests_to_scan.insert(PathBuf::from(label));
+            for name in names {
+                let candidate = canon_group.join(&name).join("Cargo.toml");
+                if fs::symlink_metadata(&candidate)
+                    .is_ok_and(|m| m.is_file() && !guards::reparse(&m))
+                {
+                    let label = format!("{group_prefix}/{name}/Cargo.toml");
+                    let rel = PathBuf::from(&label);
+                    if !manifests_to_scan.contains(&rel) {
+                        hash_file_or_absent(&mut hasher, &label, &candidate)?;
+                        manifests_to_scan.insert(rel);
+                    }
+                }
+            }
         }
     }
     hash_referenced_local_manifests(&mut hasher, src, &manifests_to_scan)?;
@@ -347,10 +379,13 @@ fn extract_toml_path_values(content: &str) -> Vec<String> {
 
 fn resolve_s3_client(cache_env: &Environment, allow_loopback_http: bool) -> Option<S3Client> {
     for var in ["BUILD_CACHE_STORAGE_CONFIG", "STORAGE_CONFIG"] {
-        let raw = cache_env
+        let Some(raw) = cache_env
             .get(var)
             .map(|s| s.trim())
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         if let Ok(cfg) = crate::json::parse(raw.as_bytes())
             && cfg.get("backend").is_none()
             && let Ok(client) = S3Client::from_config(&cfg, allow_loopback_http)
@@ -465,6 +500,7 @@ fn merge_extracted(
 
 pub fn restore(
     src: &Path,
+    manifest: &Path,
     root: &Path,
     target_dir: &Path,
     build_env: &Environment,
@@ -472,6 +508,7 @@ pub fn restore(
 ) -> Result<CacheLookup> {
     restore_with_options(
         src,
+        manifest,
         root,
         target_dir,
         build_env,
@@ -481,8 +518,10 @@ pub fn restore(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn restore_with_options(
     src: &Path,
+    manifest: &Path,
     root: &Path,
     target_dir: &Path,
     build_env: &Environment,
@@ -496,7 +535,7 @@ pub fn restore_with_options(
     let mut rustc_args = cargo_prefix.to_vec();
     rustc_args.push("-Vv");
     let vv = read_rustc_vv(src, build_env, &rustc_args)?;
-    let key = compute_key_with_rustc(src, target_dir, build_env, &vv)?;
+    let key = compute_key_with_rustc(src, manifest, target_dir, build_env, &vv)?;
     if marker_matches(target_dir, &key) && target_dir.join("release").is_dir() {
         return Ok(CacheLookup::Hit(key));
     }
@@ -510,7 +549,6 @@ pub fn restore_with_options(
         return Ok(CacheLookup::Miss(key));
     };
     // Materialize crates.io sources before touching restored .fingerprint mtimes.
-    let manifest = src.join("tools/release-cli/Cargo.toml");
     let manifest_str = manifest.to_string_lossy().into_owned();
     let mut fetch_args = cargo_prefix.to_vec();
     fetch_args.extend(["fetch", "--locked", "--manifest-path", &manifest_str]);
@@ -558,10 +596,10 @@ pub fn restore_with_options(
 
 fn discover_local_idents(
     src: &Path,
+    manifest: &Path,
     build_env: &Environment,
     cargo_prefix: &[&str],
 ) -> Result<BTreeSet<String>> {
-    let manifest = src.join("tools/release-cli/Cargo.toml");
     let mut cmd = Command::new("cargo");
     cmd.current_dir(src)
         .env_clear()
@@ -575,14 +613,14 @@ fn discover_local_idents(
             "--offline",
             "--manifest-path",
         ])
-        .arg(&manifest);
+        .arg(manifest);
     let output = cmd.output().map_err(|_| "Failed to run cargo metadata")?;
     if !output.status.success() {
         return Err("cargo metadata failed during native target cache save");
     }
     let parsed: Value =
         serde_json::from_slice(&output.stdout).map_err(|_| "Invalid cargo metadata JSON")?;
-    let mut idents = BTreeSet::from(["leap_release".to_owned()]);
+    let mut idents = BTreeSet::new();
     if let Some(packages) = parsed["packages"].as_array() {
         for pkg in packages.iter().filter(|p| p["source"].is_null()) {
             if let Some(name) = pkg["name"].as_str() {
@@ -651,6 +689,7 @@ fn copy_filtered_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64
 
 pub fn save(
     src: &Path,
+    manifest: &Path,
     root: &Path,
     target_dir: &Path,
     build_env: &Environment,
@@ -659,6 +698,7 @@ pub fn save(
 ) -> Result<bool> {
     save_with_options(
         src,
+        manifest,
         root,
         target_dir,
         build_env,
@@ -672,6 +712,7 @@ pub fn save(
 #[allow(clippy::too_many_arguments)]
 pub fn save_with_options(
     src: &Path,
+    manifest: &Path,
     root: &Path,
     target_dir: &Path,
     build_env: &Environment,
@@ -690,7 +731,7 @@ pub fn save_with_options(
     if !release_dir.is_dir() {
         return Ok(false);
     }
-    let local_idents = discover_local_idents(src, build_env, cargo_prefix)?;
+    let local_idents = discover_local_idents(src, manifest, build_env, cargo_prefix)?;
     let work = tempfile::Builder::new()
         .prefix("native-target-save-")
         .tempdir_in(root)
