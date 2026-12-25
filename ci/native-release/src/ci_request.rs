@@ -45,7 +45,7 @@ pub fn approved_shard_count(stage: &str) -> u16 {
         "flutter-vm" => 12,
         "rust" => 4,
         "flutter-browser" => 3,
-        "worker" | "web" | "packaging" | "relay" => 2,
+        "worker" | "web" | "mcp" | "relay" | "packaging" => 2,
         _ => 1,
     }
 }

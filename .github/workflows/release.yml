@@ -492,6 +492,71 @@ jobs:
           RELEASE_ARTIFACT_KIND: diagnostics
           RELEASE_ARTIFACT_SCOPE: verify-windows-native
 
+  windows_flutter_checks:
+    name: Windows Flutter checks (${{ needs.resolve.outputs.workflow_id }})
+    needs: [resolve, windows_sdk]
+    if: ${{ !cancelled() && inputs.run_test && !inputs.preview_windows_self_sign && needs.resolve.result == 'success' && needs.windows_sdk.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'windows') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    environment: downloads
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Restore public Flutter SDK cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
+      - name: Run Flutter checks without packaging
+        run: bash ci/native-release/run.sh verify-build
+        env:
+          LEAP_DESKTOP_CHECK: flutter
+          RELEASE_TARGET: windows
+          LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
+          LEAPTERM_WINDOWS_SDK_MANIFEST_SHA256: ${{ needs.windows_sdk.outputs.manifest_sha256 }}
+          LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
+          LEAP_WINDOWS_SUITE_PUBLISHER_KEY_BASE64: ${{ vars.LEAP_WINDOWS_SUITE_PUBLISHER_KEY_BASE64 }}
+          LEAP_WINDOWS_SUITE_APPROVAL_KEY_BASE64: ${{ vars.LEAP_WINDOWS_SUITE_APPROVAL_KEY_BASE64 }}
+          RELEASE_REQUEST: ${{ toJSON(inputs) }}
+          RESOLVED_SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          RESOLVED_VERSION: ${{ needs.resolve.outputs.version }}
+          RESOLVED_BUILD_NUMBER: ${{ needs.resolve.outputs.build_number }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
+          SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
+          DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
+          BUILD_CONFIG: '{}'
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
+      - name: Retain encrypted diagnostics privately
+        if: ${{ always() }}
+        run: bash ci/native-release/run.sh retain-artifacts
+        env:
+          RELEASE_TARGET: windows
+          RELEASE_REQUEST: ${{ toJSON(inputs) }}
+          RESOLVED_SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          RESOLVED_VERSION: ${{ needs.resolve.outputs.version }}
+          RESOLVED_BUILD_NUMBER: ${{ needs.resolve.outputs.build_number }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
+          SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          RELEASE_ARTIFACT_KIND: diagnostics
+          RELEASE_ARTIFACT_SCOPE: verify-windows-flutter
+
   windows_track:
     name: Windows track (${{ needs.resolve.outputs.workflow_id }})
     needs: [resolve, windows_sdk]
@@ -654,6 +719,70 @@ jobs:
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
           RELEASE_ARTIFACT_KIND: diagnostics
           RELEASE_ARTIFACT_SCOPE: verify-macos-native
+
+  macos_flutter_checks:
+    name: macOS Flutter checks (${{ needs.resolve.outputs.workflow_id }})
+    needs: [resolve]
+    if: ${{ !cancelled() && inputs.run_test && !inputs.preview_windows_self_sign && needs.resolve.result == 'success' && (inputs.verify_target == 'all' || inputs.verify_target == 'slow' || inputs.verify_target == 'macos') && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
+    environment: downloads
+    permissions:
+      contents: read
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Restore public Flutter SDK cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
+          key: public-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-flutter-sdk-3.50.3-493b58a7f990b9f69491a0116208c713946ece77
+      - name: Run Flutter checks without packaging
+        run: bash ci/native-release/run.sh verify-build
+        env:
+          LEAP_DESKTOP_CHECK: flutter
+          RELEASE_TARGET: macos
+          LEAP_PUBLIC_FLUTTER_SDK_CACHE_DIR: ${{ runner.temp }}/public-toolchain-cache/flutter-sdk
+          LEAPTERM_VPN_PROVIDER_PUBLIC_KEY: ${{ vars.LEAPTERM_VPN_PROVIDER_PUBLIC_KEY }}
+          LEAP_WINDOWS_SUITE_PUBLISHER_KEY_BASE64: ${{ vars.LEAP_WINDOWS_SUITE_PUBLISHER_KEY_BASE64 }}
+          LEAP_WINDOWS_SUITE_APPROVAL_KEY_BASE64: ${{ vars.LEAP_WINDOWS_SUITE_APPROVAL_KEY_BASE64 }}
+          RELEASE_REQUEST: ${{ toJSON(inputs) }}
+          RESOLVED_SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          RESOLVED_VERSION: ${{ needs.resolve.outputs.version }}
+          RESOLVED_BUILD_NUMBER: ${{ needs.resolve.outputs.build_number }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
+          SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
+          DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
+          BUILD_CONFIG: '{}'
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
+      - name: Retain encrypted diagnostics privately
+        if: ${{ always() }}
+        run: bash ci/native-release/run.sh retain-artifacts
+        env:
+          RELEASE_TARGET: macos
+          RELEASE_REQUEST: ${{ toJSON(inputs) }}
+          RESOLVED_SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          RESOLVED_VERSION: ${{ needs.resolve.outputs.version }}
+          RESOLVED_BUILD_NUMBER: ${{ needs.resolve.outputs.build_number }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          SOURCE_KNOWN_HOSTS: ${{ secrets.SOURCE_KNOWN_HOSTS }}
+          SOURCE_SUBMODULE_TOKEN: ${{ secrets.SOURCE_SUBMODULE_TOKEN }}
+          SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
+          STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
+          RELEASE_ARTIFACT_KIND: diagnostics
+          RELEASE_ARTIFACT_SCOPE: verify-macos-flutter
 
   macos_track:
     name: macOS track (${{ needs.resolve.outputs.workflow_id }})
@@ -1993,8 +2122,8 @@ jobs:
 
   option1_signatures:
     name: Sign exact verified public candidate bytes
-    needs: [resolve, launcher_contracts, linux_track, windows_track, windows_native_checks, macos_track, macos_native_checks, android_track, web_track, ios_track]
-    if: ${{ !failure() && !cancelled() && !inputs.build_only && inputs.release_route == 'option1' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && inputs.verify_target != 'ios' && (needs.windows_track.result == 'success' || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')) && (needs.windows_native_checks.result == 'success' || (needs.windows_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.macos_native_checks.result == 'success' || (needs.macos_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) }}
+    needs: [resolve, launcher_contracts, linux_track, windows_track, windows_native_checks, windows_flutter_checks, macos_track, macos_native_checks, macos_flutter_checks, android_track, web_track, ios_track]
+    if: ${{ !failure() && !cancelled() && !inputs.build_only && inputs.release_route == 'option1' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && inputs.verify_target != 'ios' && (needs.windows_track.result == 'success' || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')) && (needs.windows_native_checks.result == 'success' || (needs.windows_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.windows_flutter_checks.result == 'success' || (needs.windows_flutter_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.macos_native_checks.result == 'success' || (needs.macos_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) && (needs.macos_flutter_checks.result == 'success' || (needs.macos_flutter_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) }}
     environment: package-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -2054,8 +2183,8 @@ jobs:
 
   publish:
     name: Publish release (${{ needs.resolve.outputs.workflow_id }})
-    if: ${{ !failure() && !cancelled() && !inputs.build_only && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (needs.windows_native_checks.result == 'success' || (needs.windows_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.macos_native_checks.result == 'success' || (needs.macos_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) && needs.option1_signatures.result == 'success' && inputs.release_route == 'option1' }}
-    needs: [resolve, launcher_contracts, linux_track, windows_track, windows_native_checks, macos_track, macos_native_checks, android_track, web_track, ios_track, option1_signatures]
+    if: ${{ !failure() && !cancelled() && !inputs.build_only && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && (needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test)) && (needs.windows_native_checks.result == 'success' || (needs.windows_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.windows_flutter_checks.result == 'success' || (needs.windows_flutter_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'windows')))) && (needs.macos_native_checks.result == 'success' || (needs.macos_native_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) && (needs.macos_flutter_checks.result == 'success' || (needs.macos_flutter_checks.result == 'skipped' && (!inputs.run_test || (inputs.verify_target != 'all' && inputs.verify_target != 'slow' && inputs.verify_target != 'macos')))) && needs.option1_signatures.result == 'success' && inputs.release_route == 'option1' }}
+    needs: [resolve, launcher_contracts, linux_track, windows_track, windows_native_checks, windows_flutter_checks, macos_track, macos_native_checks, macos_flutter_checks, android_track, web_track, ios_track, option1_signatures]
     environment: public-release
     runs-on: ubuntu-24.04
     timeout-minutes: 180

@@ -7,15 +7,15 @@ on:
     inputs:
       version:
         description: Release version to verify across Linux, Windows, and macOS (for example 0.1.3)
-        required: true
-        default: "0.1.3"
+        required: false
+        default: ""
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: verify-agent-install-${{ github.ref }}-${{ inputs.version || '0.1.3' }}
+  group: verify-agent-install-${{ github.ref }}-${{ inputs.version || 'latest' }}
   cancel-in-progress: true
 
 jobs:
@@ -54,8 +54,53 @@ jobs:
       - name: Verify leap-agent installation and runtime library closure on ${{ matrix.runner }}
         shell: bash
         env:
-          VERIFY_VERSION: ${{ inputs.version || '0.1.3' }}
+          INPUT_VERSION: ${{ inputs.version }}
           LEAPTERM_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           node --test ci/test_verify_agent_install_e2e.mjs
+          VERIFY_VERSION="$(node -e '
+            const raw = (process.env.INPUT_VERSION || "").trim().replace(/^v/i, "");
+            if (raw) {
+              process.stdout.write(raw);
+              process.exit(0);
+            }
+            const repo = process.env.LEAPTERM_REPO;
+            const headers = {
+              Accept: "application/vnd.github+json",
+              "User-Agent": "leapterm-release-verify-agent-install",
+            };
+            const token = (process.env.GITHUB_TOKEN || "").trim();
+            if (token) headers.Authorization = `Bearer ${token}`;
+            (async () => {
+              const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=20`, { headers });
+              if (!res.ok) {
+                console.error(`Failed to list releases for ${repo}: HTTP ${res.status}`);
+                process.exit(1);
+              }
+              const releases = await res.json();
+              const pick = (allowPrerelease) =>
+                Array.isArray(releases)
+                  ? releases.find(
+                      (r) =>
+                        r &&
+                        !r.draft &&
+                        (allowPrerelease || !r.prerelease) &&
+                        Array.isArray(r.assets) &&
+                        r.assets.some((a) => a && a.name === "SHA256SUMS"),
+                    )
+                  : null;
+              const release = pick(false) || pick(true);
+              if (release && typeof release.tag_name === "string") {
+                process.stdout.write(release.tag_name.trim().replace(/^v/i, ""));
+              }
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          ')"
+          if [ -z "${VERIFY_VERSION}" ]; then
+            echo "No published GitHub release containing SHA256SUMS found in ${LEAPTERM_REPO}; skipping live download verification."
+            exit 0
+          fi
           node ci/verify-agent-install-e2e.mjs --version "${VERIFY_VERSION}" --repo "${LEAPTERM_REPO}"

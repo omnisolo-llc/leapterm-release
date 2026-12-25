@@ -224,7 +224,7 @@ fn desktop_check<'a>(
 ) -> Result<Option<&'a str>> {
     match env.get("LEAP_DESKTOP_CHECK").map(String::as_str) {
         None | Some("full") => Ok(None),
-        Some(check @ ("package" | "native"))
+        Some(check @ ("package" | "native" | "flutter"))
             if command == "verify-build"
                 && request.run_test
                 && !request.preview_windows_self_sign
@@ -251,7 +251,7 @@ fn desktop_jobs_require_verify_build_with_tests_and_no_preview() {
         request.build_only = build_only;
         for target in ["windows", "macos"] {
             env.insert("RELEASE_TARGET".into(), target.into());
-            for job in ["package", "native"] {
+            for job in ["package", "native", "flutter"] {
                 env.insert("LEAP_DESKTOP_CHECK".into(), job.into());
                 assert_eq!(
                     desktop_check(&env, "verify-build", &request).unwrap(),
