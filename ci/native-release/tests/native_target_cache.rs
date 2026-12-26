@@ -1,8 +1,9 @@
 use leap_release_launcher::{
     Environment,
     native_target_cache::{
-        CacheLookup, KEY_MARKER_FILE, MAX_NATIVE_TARGET_CACHE_BYTES, compute_key_with_rustc,
-        read_rustc_vv, resolve_native_cargo_home, resolve_native_target_dir, restore_with_options,
+        CacheLookup, KEY_MARKER_FILE, MAX_NATIVE_TARGET_CACHE_BYTES,
+        MAX_STAGED_NATIVE_TARGET_CACHE_BYTES, compute_key_with_rustc, read_rustc_vv,
+        resolve_native_cargo_home, resolve_native_target_dir, restore_with_options,
         save_with_options,
     },
 };
@@ -361,7 +362,9 @@ fn native_target_cache_end_to_end_real_cargo_loopback_s3_and_tamper_rejection() 
     let key = compute_key_with_rustc(&src, &manifest, &target_dir, &build_env, &vv).unwrap();
     assert!(key.starts_with("native-target-cache/v1/"));
     const {
-        assert!(MAX_NATIVE_TARGET_CACHE_BYTES == 512 * 1024 * 1024);
+        assert!(MAX_NATIVE_TARGET_CACHE_BYTES == 1024 * 1024 * 1024);
+        assert!(MAX_STAGED_NATIVE_TARGET_CACHE_BYTES == 4 * 1024 * 1024 * 1024);
+        assert!(MAX_STAGED_NATIVE_TARGET_CACHE_BYTES > MAX_NATIVE_TARGET_CACHE_BYTES);
     }
 
     // 1) Initial miss
@@ -640,6 +643,8 @@ fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_cl
         saw_auth_on_redirect_download: bool,
         corrupt_next_download: bool,
         download_count: usize,
+        upload_count: usize,
+        deleted_assets: usize,
         deleted_releases: usize,
     }
 
@@ -798,6 +803,7 @@ fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_cl
         {
             let name = parse_query_param(query, "name").unwrap();
             let label = parse_query_param(query, "label").unwrap();
+            guard.upload_count += 1;
             guard.next_asset_id += 1;
             let aid = guard.next_asset_id;
             if let Some(rel) = guard.releases.iter_mut().find(|r| r.id == rid) {
@@ -814,6 +820,20 @@ fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_cl
                 "201 Created",
                 serde_json::json!({"id": aid, "name": name, "state": "uploaded"}),
             );
+        }
+        if method == "DELETE"
+            && let Some(aid_raw) =
+                path.strip_prefix("/repos/example-org/private-source/releases/assets/")
+            && let Ok(aid) = aid_raw.parse::<u64>()
+        {
+            let mut removed = 0;
+            for rel in &mut guard.releases {
+                let before = rel.assets.len();
+                rel.assets.retain(|a| a.id != aid);
+                removed += before - rel.assets.len();
+            }
+            guard.deleted_assets += removed;
+            return write_json(&mut stream, "204 No Content", serde_json::Value::Null);
         }
         if method == "GET"
             && let Some(aid_raw) =
@@ -1014,6 +1034,33 @@ fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_cl
         assert_eq!(st.deleted_releases, 1);
         assert_eq!(st.releases.len(), 1);
         assert_eq!(st.releases[0].assets.len(), 1);
+        assert_eq!(st.upload_count, 1);
+        assert_eq!(st.deleted_assets, 0);
+    }
+
+    // A concurrent runner producing a different tarball (e.g. different mtimes)
+    // for the same key must keep the already-verified uploaded asset immutable.
+    fs::remove_file(target_1.join(KEY_MARKER_FILE)).unwrap();
+    fs::write(target_1.join("release/deps/ext_dep_extra.d"), b"extra").unwrap();
+    let saved_again = leap_release_launcher::native_target_cache::save_with_endpoints(
+        &src,
+        &manifest,
+        &root,
+        &target_1,
+        &build_env,
+        &cache_env,
+        &key,
+        &base_url,
+        &base_url,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(saved_again);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.upload_count, 1);
+        assert_eq!(st.deleted_assets, 0);
     }
 
     // Corrupting asset bytes during download must fail closed without polluting target_1.
@@ -1100,4 +1147,75 @@ fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_cl
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn save_and_restore_accept_uncompressed_tree_above_512_mib_when_archive_fits() {
+    let server = LoopbackS3Server::start();
+    let temp = tempfile::tempdir().unwrap();
+    let base = strip_verbatim(temp.path().canonicalize().unwrap());
+    let root = base.join("work");
+    let cargo_home = root.join("cargo-home");
+    let target_dir = root.join("native-target");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::create_dir_all(target_dir.join("release/deps")).unwrap();
+    let (src, cli) = create_real_vendored_workspace(&base);
+    let manifest = cli.join("Cargo.toml");
+
+    let os_clean = leap_release_launcher::clean_environment(&std::env::vars().collect());
+    let mut build_env = os_clean.clone();
+    build_env.insert("HOME".into(), root.to_string_lossy().into_owned());
+    build_env.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+    let mut cache_env = os_clean;
+    cache_env.insert("STORAGE_CONFIG".into(), server.storage_config_json());
+
+    let vv = read_rustc_vv(&src, &build_env, &["-Vv"]).unwrap();
+    let key = compute_key_with_rustc(&src, &manifest, &target_dir, &build_env, &vv).unwrap();
+
+    // 513 MiB sparse external artifact exceeds the old 512 MiB staging cap
+    // while compressing to ~510 KiB (matching opt-level=0 release deps).
+    const LARGE_LEN: u64 = 513 * 1024 * 1024;
+    let large = target_dir.join("release/deps/libext_dep_large.rlib");
+    let file = fs::File::create(&large).unwrap();
+    file.set_len(LARGE_LEN).unwrap();
+    drop(file);
+
+    let saved = save_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &cache_env,
+        &key,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(saved);
+    {
+        let store = server.store.lock().unwrap();
+        let compressed = store.objects[&key].1.len() as u64;
+        assert!(compressed < 512 * 1024 * 1024, "compressed={compressed}");
+    }
+
+    fs::remove_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    let restored = restore_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &cache_env,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(restored, CacheLookup::Hit(key));
+    assert_eq!(fs::metadata(&large).unwrap().len(), LARGE_LEN);
 }
