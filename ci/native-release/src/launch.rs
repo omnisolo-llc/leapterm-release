@@ -319,7 +319,10 @@ pub fn validate_configuration(env: &Environment, command: &str) -> Result<Reques
     }
     let mut request = Request::parse(required(env, "RELEASE_REQUEST")?)?;
     request.validate_target(target)?;
-    let native_desktop_check = desktop_check(env, command, &request)? == Some("native");
+    let split_non_packaging_check = matches!(
+        desktop_check(env, command, &request)?,
+        Some("native" | "flutter")
+    );
     if command == "verify-ios" && (!request.build_only || request.ios_action != "skip") {
         return Err("verify-ios requires unsigned build-only request");
     }
@@ -337,7 +340,7 @@ pub fn validate_configuration(env: &Environment, command: &str) -> Result<Reques
             return Err("Full release source differs from resolver");
         }
         if target != "resolve"
-            && !native_desktop_check
+            && !split_non_packaging_check
             && !["windows-sdk", "retain-artifacts"].contains(&command)
         {
             let config = crate::json::parse(required(env, "BUILD_CONFIG")?.as_bytes())?;

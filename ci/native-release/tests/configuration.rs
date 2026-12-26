@@ -215,6 +215,87 @@ fn full_release_keeps_explicit_sha_and_binds_later_jobs_to_resolver() {
 }
 
 #[test]
+fn full_release_split_flutter_and_native_checks_allow_empty_build_config_unlike_packaging_tracks() {
+    let mut base = env();
+    let request = json!({
+        "release_route": "option1",
+        "build_only": false,
+        "verify_target": "all",
+        "preview_windows_self_sign": false,
+        "source_sha": "a".repeat(40),
+        "version": "0.1.38",
+        "build_number": "107",
+        "ios_action": "upload",
+        "automatic_release": false,
+        "include_selfhost": false,
+        "auto_promote": true,
+        "run_test": true,
+        "verified_pre_release_ci": true
+    });
+    base.insert("RELEASE_REQUEST".into(), request.to_string());
+    base.insert("RESOLVED_SOURCE_SHA".into(), "a".repeat(40));
+    base.insert("BUILD_CONFIG".into(), "{}".into());
+    base.insert("STORAGE_CONFIG".into(), "{}".into());
+
+    for target in ["windows", "macos", "ios"] {
+        for check in ["native", "flutter"] {
+            let mut check_env = base.clone();
+            check_env.insert("RELEASE_TARGET".into(), target.into());
+            check_env.insert("LEAP_DESKTOP_CHECK".into(), check.into());
+            launch::validate_configuration(&check_env, "verify-build")
+                .unwrap_or_else(|err| panic!("{target}/{check} check failed: {err}"));
+
+            let mut missing_resolved = check_env.clone();
+            missing_resolved.remove("RESOLVED_SOURCE_SHA");
+            assert!(
+                launch::validate_configuration(&missing_resolved, "verify-build").is_err(),
+                "{target}/{check} must remain bound to resolver SHA"
+            );
+
+            assert!(
+                launch::validate_configuration(&check_env, "run").is_err(),
+                "{target}/{check} must be rejected outside verify-build"
+            );
+        }
+
+        for packaging_mode in [Some("package"), Some("full"), None] {
+            let mut track_env = base.clone();
+            track_env.insert("RELEASE_TARGET".into(), target.into());
+            if let Some(mode) = packaging_mode {
+                track_env.insert("LEAP_DESKTOP_CHECK".into(), mode.into());
+            }
+            assert_eq!(
+                launch::validate_configuration(&track_env, "verify-build").err(),
+                Some("Full releases require LEAP_ENABLE_VPN=true"),
+                "{target} ({packaging_mode:?}) must still require LEAP_ENABLE_VPN=true"
+            );
+        }
+    }
+
+    for non_split_target in ["linux", "android", "web"] {
+        let mut bad_target = base.clone();
+        bad_target.insert("RELEASE_TARGET".into(), non_split_target.into());
+        bad_target.insert("LEAP_DESKTOP_CHECK".into(), "flutter".into());
+        assert_eq!(
+            launch::validate_configuration(&bad_target, "verify-build").err(),
+            Some("Invalid desktop verification job"),
+            "{non_split_target} must not accept LEAP_DESKTOP_CHECK=flutter"
+        );
+    }
+
+    let mut no_test_request = request;
+    no_test_request["run_test"] = json!(false);
+    let mut no_test_env = base.clone();
+    no_test_env.insert("RELEASE_TARGET".into(), "ios".into());
+    no_test_env.insert("LEAP_DESKTOP_CHECK".into(), "flutter".into());
+    no_test_env.insert("RELEASE_REQUEST".into(), no_test_request.to_string());
+    assert_eq!(
+        launch::validate_configuration(&no_test_env, "verify-build").err(),
+        Some("Invalid desktop verification job")
+    );
+}
+
+#[test]
 fn foreign_identity_paths_commands_and_missing_fields_fail_before_any_acquisition() {
     for (key, values) in [
         (
