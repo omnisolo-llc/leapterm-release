@@ -179,7 +179,13 @@ fn public_writer_requires_ordered_native_archive_and_independent_readback_output
     let partial = &workflow["jobs"]["promote_ios_partial"];
     assert_eq!(
         partial["needs"],
-        json!(["resolve", "launcher_contracts", "ios_track"])
+        json!([
+            "resolve",
+            "launcher_contracts",
+            "ios_track",
+            "ios_native_checks",
+            "ios_flutter_checks"
+        ])
     );
     assert_eq!(partial["permissions"]["actions"], "write");
     assert_eq!(publish["permissions"]["actions"], "write");

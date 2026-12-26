@@ -742,6 +742,8 @@ pub fn reviewed_public_toolchain_cache(
                 | "android_track"
                 | "web_track"
                 | "ios_track"
+                | "ios_native_checks"
+                | "ios_flutter_checks"
                 | "verify",
             "flutter-sdk",
         ) | ("release.yml", "android_track" | "verify", "android-ndk")
@@ -988,6 +990,8 @@ impl Audit {
                     ("web_track", "flutter-sdk"),
                     ("web_track", "playwright-chromium"),
                     ("ios_track", "flutter-sdk"),
+                    ("ios_native_checks", "flutter-sdk"),
+                    ("ios_flutter_checks", "flutter-sdk"),
                     ("source_ci_gate", "flutter-sdk"),
                     ("source_ci_gate", "playwright-chromium"),
                 ] {
