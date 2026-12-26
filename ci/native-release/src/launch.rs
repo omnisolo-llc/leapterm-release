@@ -42,11 +42,29 @@ pub fn checkout_failure(path: &Path) -> &'static str {
             vec!["Permission denied (publickey)", "Repository not found"],
         ),
         (
+            "checkout-git-lock",
+            vec![
+                ".lock': File exists",
+                "shallow.lock",
+                "index.lock",
+                "Unable to create '",
+            ],
+        ),
+        (
             "checkout-network",
             vec![
                 "Could not resolve hostname",
                 "Connection timed out",
+                "Operation timed out",
                 "Connection refused",
+                "Connection reset",
+                "Broken pipe",
+                "kex_exchange_identification",
+                "unexpected end of file",
+                "early EOF",
+                "fetch-pack",
+                "Network is unreachable",
+                "timed out",
             ],
         ),
         (
@@ -527,13 +545,15 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-enum PrivateTaskDir {
+#[doc(hidden)]
+pub enum PrivateTaskDir {
     Deterministic(PathBuf),
     Temporary(tempfile::TempDir),
 }
 
 impl PrivateTaskDir {
-    fn create(runner: &Path) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn create(runner: &Path) -> Result<Self> {
         let candidate = runner.join("native-private-task");
         if directory(&candidate).is_ok() {
             return Ok(Self::Deterministic(candidate));
@@ -551,7 +571,8 @@ impl PrivateTaskDir {
         Ok(Self::Temporary(temp))
     }
 
-    fn path(&self) -> &Path {
+    #[doc(hidden)]
+    pub fn path(&self) -> &Path {
         match self {
             Self::Deterministic(path) => path.as_path(),
             Self::Temporary(temp) => temp.path(),
@@ -938,7 +959,7 @@ pub(crate) fn fetch_reviewed_branch(
             ]),
             acquisition,
             Duration::from_secs(300),
-            3,
+            4,
         )?;
         return source::resolve_revision(src, requested_sha, acquisition);
     }
@@ -957,7 +978,7 @@ pub(crate) fn fetch_reviewed_branch(
         ]),
         acquisition,
         Duration::from_secs(180),
-        3,
+        4,
     )?;
     match source::resolve_revision(src, requested_sha, acquisition) {
         Ok(sha) => Ok(sha),
@@ -975,7 +996,7 @@ pub(crate) fn fetch_reviewed_branch(
             }
             args.push("origin".into());
             args.push(refspec);
-            source::git_retry(src, &args, acquisition, Duration::from_secs(300), 3)?;
+            source::git_retry(src, &args, acquisition, Duration::from_secs(300), 4)?;
             source::resolve_revision(src, requested_sha, acquisition)
         }
     }
@@ -1540,6 +1561,18 @@ fn build_native_stage(
     }
     let cache_lookup =
         crate::native_target_cache::restore(src, &manifest, root, &target_dir, &build, env);
+    match &cache_lookup {
+        Ok(crate::native_target_cache::CacheLookup::Hit(_)) => {
+            println!("Native release phase: native-target-cache (hit)");
+        }
+        Ok(crate::native_target_cache::CacheLookup::Miss(_)) => {
+            println!("Native release phase: native-target-cache (miss)");
+        }
+        Ok(crate::native_target_cache::CacheLookup::Unavailable) => {}
+        Err(err) => {
+            eprintln!("Native release warning: native-target-cache restore failed: {err}");
+        }
+    }
     println!("Native release phase: native-tool-build");
     process::run(
         Path::new("cargo"),
@@ -1565,8 +1598,14 @@ fn build_native_stage(
         return Err("Native release executable missing");
     }
     if let Ok(crate::native_target_cache::CacheLookup::Miss(ref key)) = cache_lookup {
-        let _ =
-            crate::native_target_cache::save(src, &manifest, root, &target_dir, &build, env, key);
+        match crate::native_target_cache::save(src, &manifest, root, &target_dir, &build, env, key)
+        {
+            Ok(true) => println!("Native release phase: native-target-cache (saved)"),
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("Native release warning: native-target-cache save failed: {err}");
+            }
+        }
     }
     #[cfg(unix)]
     {

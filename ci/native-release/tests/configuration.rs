@@ -591,3 +591,139 @@ fn run_test_flag_defaults_false_and_normalizes_consistently() {
         serde_json::from_str(&explicit_true.normalized().unwrap()).unwrap();
     assert_eq!(true_normalized["run_test"], json!(true));
 }
+
+#[test]
+fn checkout_failure_classifies_git_locks_and_transient_ssh_network_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bootstrap.log");
+    fs::write(
+        &path,
+        "fatal: Unable to create '/work/.git/shallow.lock': File exists.",
+    )
+    .unwrap();
+    assert_eq!(launch::checkout_failure(&path), "checkout-git-lock");
+
+    for msg in [
+        "kex_exchange_identification: read: Connection reset by peer",
+        "client_loop: send disconnect: Broken pipe",
+        "fatal: the remote end hung up unexpectedly; early EOF",
+        "ssh: connect to host ssh.github.com port 443: Operation timed out",
+    ] {
+        fs::write(&path, msg).unwrap();
+        assert_eq!(
+            launch::checkout_failure(&path),
+            "checkout-network",
+            "expected checkout-network for {msg}"
+        );
+    }
+}
+
+#[test]
+fn git_retry_cleans_stale_git_locks_and_succeeds_against_real_bare_repo() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    let bare = temp.path().join("bare.git");
+    let dest = temp.path().join("dest");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+
+    for (cwd, args) in [
+        (&bare, vec!["init", "--bare"]),
+        (&work, vec!["init", "-b", "main"]),
+        (&work, vec!["config", "user.name", "Test User"]),
+        (&work, vec!["config", "user.email", "test@example.com"]),
+    ] {
+        let status = Command::new("git")
+            .args(&args)
+            .current_dir(cwd)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    fs::write(work.join("README.md"), "ok\n").unwrap();
+    for args in [
+        vec!["add", "README.md"],
+        vec!["commit", "-m", "init"],
+        vec!["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    ] {
+        let status = Command::new("git")
+            .args(&args)
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let expected_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let expected_sha = expected_sha.trim();
+
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dest)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .args(["remote", "add", "origin", bare.to_str().unwrap()])
+        .current_dir(&dest)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Simulate stale lockfiles left by a killed fetch attempt alongside an unrelated user file.
+    fs::create_dir_all(dest.join(".git/refs/remotes/origin")).unwrap();
+    fs::write(dest.join(".git/shallow.lock"), "pid 1\n").unwrap();
+    fs::write(dest.join(".git/index.lock"), "pid 1\n").unwrap();
+    fs::write(
+        dest.join(".git/refs/remotes/origin/reviewed.lock"),
+        "pid 1\n",
+    )
+    .unwrap();
+    fs::write(dest.join(".git/description"), "keep\n").unwrap();
+
+    let clean_env = Environment::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
+    let fetch_args: Vec<String> = [
+        "-c",
+        "protocol.file.allow=always",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--depth=1",
+        "origin",
+        "+refs/heads/main:refs/remotes/origin/reviewed",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    leap_release_launcher::source::git_retry(
+        &dest,
+        &fetch_args,
+        &clean_env,
+        std::time::Duration::from_secs(30),
+        3,
+    )
+    .expect("git_retry must remove stale locks and succeed against real repo");
+
+    assert!(!dest.join(".git/shallow.lock").exists());
+    assert!(!dest.join(".git/index.lock").exists());
+    assert!(!dest.join(".git/refs/remotes/origin/reviewed.lock").exists());
+    assert!(dest.join(".git/description").exists());
+    let resolved = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "refs/remotes/origin/reviewed"])
+            .current_dir(&dest)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(resolved.trim(), expected_sha);
+}

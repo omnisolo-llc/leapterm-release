@@ -603,3 +603,501 @@ fn storage_config_fallback_applies_when_build_cache_var_missing_or_empty() {
     .unwrap();
     assert!(matches!(miss_when_blank, CacheLookup::Miss(_)));
 }
+
+#[test]
+fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_closed_on_tamper_or_public_repo()
+ {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    #[derive(Clone)]
+    struct GhAsset {
+        id: u64,
+        name: String,
+        label: String,
+        state: String,
+        bytes: Vec<u8>,
+    }
+    struct GhDraft {
+        id: u64,
+        tag_name: String,
+        body: String,
+        draft: bool,
+        prerelease: bool,
+        assets: Vec<GhAsset>,
+    }
+    #[derive(Default)]
+    struct GhState {
+        next_release_id: u64,
+        next_asset_id: u64,
+        private_repo: bool,
+        releases: Vec<GhDraft>,
+        saw_auth_on_redirect_download: bool,
+        corrupt_next_download: bool,
+        download_count: usize,
+        deleted_releases: usize,
+    }
+
+    fn parse_query_param(query: &str, key: &str) -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == key {
+                Some(v.replace("%3A", ":").replace("%3a", ":"))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn handle_gh(
+        mut stream: TcpStream,
+        base_url: &str,
+        state: &Arc<Mutex<GhState>>,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line)? == 0 {
+            return Ok(());
+        }
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            return Ok(());
+        }
+        let method = parts[0];
+        let target = parts[1];
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let len = headers
+            .get("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut body)?;
+        }
+
+        let write_json = |s: &mut TcpStream,
+                          status: &str,
+                          val: serde_json::Value|
+         -> std::io::Result<()> {
+            let payload = serde_json::to_vec(&val).unwrap();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            s.write_all(head.as_bytes())?;
+            s.write_all(&payload)
+        };
+
+        let mut guard = state.lock().unwrap();
+        if method == "GET" && path == "/repos/example-org/private-source" {
+            return write_json(
+                &mut stream,
+                "200 OK",
+                serde_json::json!({
+                    "id": 1,
+                    "full_name": "example-org/private-source",
+                    "private": guard.private_repo,
+                }),
+            );
+        }
+        if method == "GET" && path == "/repos/example-org/private-source/releases" {
+            let rows: Vec<serde_json::Value> = guard
+                .releases
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "tag_name": r.tag_name,
+                        "body": r.body,
+                        "draft": r.draft,
+                        "prerelease": r.prerelease,
+                    })
+                })
+                .collect();
+            return write_json(&mut stream, "200 OK", serde_json::Value::Array(rows));
+        }
+        if method == "POST" && path == "/repos/example-org/private-source/releases" {
+            let req_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            guard.next_release_id += 1;
+            let id = guard.next_release_id;
+            let rel = GhDraft {
+                id,
+                tag_name: req_json["tag_name"].as_str().unwrap().to_owned(),
+                body: req_json["body"].as_str().unwrap().to_owned(),
+                draft: req_json["draft"].as_bool().unwrap(),
+                prerelease: req_json["prerelease"].as_bool().unwrap(),
+                assets: Vec::new(),
+            };
+            let out = serde_json::json!({
+                "id": rel.id,
+                "tag_name": rel.tag_name,
+                "body": rel.body,
+                "draft": rel.draft,
+                "prerelease": rel.prerelease,
+            });
+            guard.releases.push(rel);
+            return write_json(&mut stream, "201 Created", out);
+        }
+        if method == "DELETE"
+            && let Some(rid_raw) = path.strip_prefix("/repos/example-org/private-source/releases/")
+            && !rid_raw.contains('/')
+            && let Ok(rid) = rid_raw.parse::<u64>()
+        {
+            guard.releases.retain(|r| r.id != rid);
+            guard.deleted_releases += 1;
+            return write_json(&mut stream, "204 No Content", serde_json::Value::Null);
+        }
+        if method == "GET"
+            && let Some(rest) = path.strip_prefix("/repos/example-org/private-source/releases/")
+            && let Some(rid_raw) = rest.strip_suffix("/assets")
+            && let Ok(rid) = rid_raw.parse::<u64>()
+        {
+            let rows: Vec<serde_json::Value> = guard
+                .releases
+                .iter()
+                .find(|r| r.id == rid)
+                .map(|r| {
+                    r.assets
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!({
+                                "id": a.id,
+                                "name": a.name,
+                                "label": a.label,
+                                "state": a.state,
+                                "size": a.bytes.len() as u64,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return write_json(&mut stream, "200 OK", serde_json::Value::Array(rows));
+        }
+        if method == "POST"
+            && let Some(rest) = path.strip_prefix("/repos/example-org/private-source/releases/")
+            && let Some(rid_raw) = rest.strip_suffix("/assets")
+            && let Ok(rid) = rid_raw.parse::<u64>()
+        {
+            let name = parse_query_param(query, "name").unwrap();
+            let label = parse_query_param(query, "label").unwrap();
+            guard.next_asset_id += 1;
+            let aid = guard.next_asset_id;
+            if let Some(rel) = guard.releases.iter_mut().find(|r| r.id == rid) {
+                rel.assets.push(GhAsset {
+                    id: aid,
+                    name: name.clone(),
+                    label: label.clone(),
+                    state: "uploaded".into(),
+                    bytes: body,
+                });
+            }
+            return write_json(
+                &mut stream,
+                "201 Created",
+                serde_json::json!({"id": aid, "name": name, "state": "uploaded"}),
+            );
+        }
+        if method == "GET"
+            && let Some(aid_raw) =
+                path.strip_prefix("/repos/example-org/private-source/releases/assets/")
+            && let Ok(aid) = aid_raw.parse::<u64>()
+        {
+            let found = guard
+                .releases
+                .iter()
+                .flat_map(|r| r.assets.iter())
+                .any(|a| a.id == aid);
+            if found {
+                let loc = format!("{base_url}/download/{aid}");
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                return stream.write_all(head.as_bytes());
+            }
+            return write_json(&mut stream, "404 Not Found", serde_json::json!({}));
+        }
+        if method == "GET"
+            && let Some(aid_raw) = path.strip_prefix("/download/")
+            && let Ok(aid) = aid_raw.parse::<u64>()
+        {
+            if headers.contains_key("authorization") {
+                guard.saw_auth_on_redirect_download = true;
+            }
+            guard.download_count += 1;
+            if let Some(asset) = guard
+                .releases
+                .iter()
+                .flat_map(|r| r.assets.iter())
+                .find(|a| a.id == aid)
+            {
+                let mut payload = asset.bytes.clone();
+                if guard.corrupt_next_download && !payload.is_empty() {
+                    guard.corrupt_next_download = false;
+                    payload[0] ^= 0xff;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(head.as_bytes())?;
+                return stream.write_all(&payload);
+            }
+            return write_json(&mut stream, "404 Not Found", serde_json::json!({}));
+        }
+        write_json(&mut stream, "404 Not Found", serde_json::json!({}))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let draft_body = serde_json::json!({
+        "schema": 1,
+        "purpose": "private-build-cache",
+        "kind": "native-target",
+    })
+    .to_string();
+    let state = Arc::new(Mutex::new(GhState {
+        next_release_id: 100,
+        next_asset_id: 200,
+        private_repo: true,
+        releases: vec![
+            // Simulate two empty duplicate drafts left by concurrent cold runs.
+            GhDraft {
+                id: 98,
+                tag_name: "ci-build-cache/v1-native-target".into(),
+                body: draft_body.clone(),
+                draft: true,
+                prerelease: true,
+                assets: Vec::new(),
+            },
+            GhDraft {
+                id: 99,
+                tag_name: "ci-build-cache/v1-native-target".into(),
+                body: draft_body,
+                draft: true,
+                prerelease: true,
+                assets: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_state = Arc::clone(&state);
+    let thread_stop = Arc::clone(&stop);
+    let thread_base = base_url.clone();
+    let handle = thread::spawn(move || {
+        while !thread_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = handle_gh(stream, &thread_base, &thread_state);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = strip_verbatim(temp.path().canonicalize().unwrap());
+    let root = base.join("work");
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    let (src, cli) = create_real_vendored_workspace(&base);
+    let manifest = cli.join("Cargo.toml");
+    let target_1 = base.join("target_1");
+    fs::create_dir_all(&target_1).unwrap();
+
+    let os_clean = leap_release_launcher::clean_environment(&std::env::vars().collect());
+    let mut build_env = os_clean.clone();
+    build_env.insert("HOME".into(), root.to_string_lossy().into_owned());
+    build_env.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+    build_env.insert(
+        "CARGO_TARGET_DIR".into(),
+        target_1.to_string_lossy().into_owned(),
+    );
+
+    let mut cache_env = os_clean;
+    cache_env.insert(
+        "SOURCE_REPOSITORY".into(),
+        "example-org/private-source".into(),
+    );
+    cache_env.insert(
+        "STORAGE_CONFIG".into(),
+        serde_json::json!({
+            "backend": "github-release-assets",
+            "kind": "application",
+            "token": "canary-gh-cache-token",
+        })
+        .to_string(),
+    );
+
+    let lookup1 = leap_release_launcher::native_target_cache::restore_with_endpoints(
+        &src,
+        &manifest,
+        &root,
+        &target_1,
+        &build_env,
+        &cache_env,
+        &base_url,
+        &base_url,
+        true,
+        &[],
+    )
+    .unwrap();
+    let CacheLookup::Miss(key) = lookup1 else {
+        panic!("expected cold GitHub cache miss, got {lookup1:?}");
+    };
+
+    let build_status = Command::new("cargo")
+        .current_dir(&src)
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target_1)
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+    assert!(
+        build_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_status.stderr)
+    );
+
+    let saved = leap_release_launcher::native_target_cache::save_with_endpoints(
+        &src,
+        &manifest,
+        &root,
+        &target_1,
+        &build_env,
+        &cache_env,
+        &key,
+        &base_url,
+        &base_url,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(saved);
+
+    // Pre-existing duplicate empty release row was deleted and 1 asset saved.
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.deleted_releases, 1);
+        assert_eq!(st.releases.len(), 1);
+        assert_eq!(st.releases[0].assets.len(), 1);
+    }
+
+    // Corrupting asset bytes during download must fail closed without polluting target_1.
+    // Wipe and reuse the same canonical target_dir path because native_target_cache
+    // hashes `cargo_target_dir` into the key (matching `PrivateTaskDir::Deterministic`).
+    state.lock().unwrap().corrupt_next_download = true;
+    fs::remove_dir_all(&target_1).unwrap();
+    fs::create_dir_all(&target_1).unwrap();
+    let corrupt_res = leap_release_launcher::native_target_cache::restore_with_endpoints(
+        &src,
+        &manifest,
+        &root,
+        &target_1,
+        &build_env,
+        &cache_env,
+        &base_url,
+        &base_url,
+        true,
+        &[],
+    );
+    assert!(
+        corrupt_res.is_err(),
+        "expected corrupt_res Err, got {corrupt_res:?}"
+    );
+    assert!(!target_1.join("release/deps").exists());
+
+    // Valid restore populates external ext-dep artifacts without auth leak on redirect target.
+    fs::remove_dir_all(&target_1).unwrap();
+    fs::create_dir_all(&target_1).unwrap();
+    let lookup2 = leap_release_launcher::native_target_cache::restore_with_endpoints(
+        &src,
+        &manifest,
+        &root,
+        &target_1,
+        &build_env,
+        &cache_env,
+        &base_url,
+        &base_url,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(lookup2, CacheLookup::Hit(key));
+    let deps_dir = target_1.join("release/deps");
+    let restored_names: Vec<String> = fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+        .collect();
+    assert!(
+        restored_names.iter().any(|n| n.contains("ext_dep")),
+        "missing external ext_dep in {restored_names:?}"
+    );
+    assert!(
+        !restored_names.iter().any(|n| n.contains("leap_release")),
+        "local crate leap_release must not be cached: {restored_names:?}"
+    );
+    assert!(
+        !restored_names.iter().any(|n| n.contains("api_protocol")),
+        "local crate api_protocol must not be cached: {restored_names:?}"
+    );
+    {
+        let st = state.lock().unwrap();
+        assert!(!st.saw_auth_on_redirect_download);
+        assert!(st.download_count >= 2);
+    }
+
+    // Public repository fails closed cleanly.
+    state.lock().unwrap().private_repo = false;
+    fs::remove_dir_all(&target_1).unwrap();
+    fs::create_dir_all(&target_1).unwrap();
+    let pub_res = leap_release_launcher::native_target_cache::restore_with_endpoints(
+        &src,
+        &manifest,
+        &root,
+        &target_1,
+        &build_env,
+        &cache_env,
+        &base_url,
+        &base_url,
+        true,
+        &[],
+    );
+    assert!(pub_res.is_err());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

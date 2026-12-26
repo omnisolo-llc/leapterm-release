@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 const MAX_FILES: usize = 100_000;
-const GIT_TRANSIENT_RETRY_ATTEMPTS: usize = 3;
+const GIT_TRANSIENT_RETRY_ATTEMPTS: usize = 4;
 #[derive(Debug)]
 pub struct Entry {
     pub mode: String,
@@ -79,6 +79,56 @@ pub fn git_with_timeout(
     safe.extend_from_slice(args);
     process::run(Path::new("git"), &safe, root, env, timeout, log.as_mut())
 }
+
+fn remove_git_locks_in_dir(dir: &Path, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            remove_git_locks_in_dir(&path, depth + 1);
+        } else if meta.is_file()
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.ends_with(".lock")
+                    && (n == "shallow.lock"
+                        || n == "index.lock"
+                        || n == "packed-refs.lock"
+                        || n == "config.lock"
+                        || n == "HEAD.lock"
+                        || n == "FETCH_HEAD.lock"
+                        || path.components().any(|c| {
+                            matches!(c.as_os_str().to_str(), Some("refs" | "modules" | "logs"))
+                        }))
+            })
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Remove stale Git lockfiles (such as `.git/shallow.lock` or `.git/index.lock`
+/// left behind after an interrupted or timed-out `git` child process) without
+/// following symlinks.
+pub fn cleanup_git_lock_files(root: &Path) {
+    let git_dir = root.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&git_dir)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        remove_git_locks_in_dir(&git_dir, 0);
+    }
+}
+
 pub fn git_retry(
     root: &Path,
     args: &[String],
@@ -89,10 +139,12 @@ pub fn git_retry(
     let attempts = max_attempts.clamp(1, 5);
     let mut last_err = "Git command failed";
     for attempt in 1..=attempts {
+        cleanup_git_lock_files(root);
         match git_with_timeout(root, args, env, per_attempt_timeout) {
             Ok(out) => return Ok(out),
             Err(err) => {
                 last_err = err;
+                cleanup_git_lock_files(root);
                 if attempt < attempts {
                     thread::sleep(Duration::from_secs(attempt as u64));
                 }

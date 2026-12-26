@@ -1,8 +1,9 @@
-//! Bounded S3/R2 external-dependency target cache and intra-job `$RUNNER_TEMP`
-//! target reuse for ephemeral `leap-release` builds across CI and release steps.
+//! Bounded S3/R2 or GitHub draft-release asset external-dependency target cache
+//! and intra-job `$RUNNER_TEMP` target reuse for ephemeral `leap-release` builds.
 use crate::{
     Environment, Result, clean_environment, direct_storage::sha256_file,
-    direct_storage_s3::S3Client, guards, process,
+    direct_storage_s3::S3Client, guards, native_target_cache_github::GitHubBuildCacheClient,
+    process,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -377,7 +378,22 @@ fn extract_toml_path_values(content: &str) -> Vec<String> {
     paths
 }
 
-fn resolve_s3_client(cache_env: &Environment, allow_loopback_http: bool) -> Option<S3Client> {
+enum CacheBackend {
+    S3(S3Client),
+    GitHub(GitHubBuildCacheClient),
+}
+
+enum ResolvedHead {
+    S3(String),
+    GitHub(crate::native_target_cache_github::GitHubCachedAsset),
+}
+
+fn resolve_cache_backend(
+    cache_env: &Environment,
+    github_api_base: &str,
+    github_upload_base: &str,
+    allow_loopback_http: bool,
+) -> Option<CacheBackend> {
     for var in ["BUILD_CACHE_STORAGE_CONFIG", "STORAGE_CONFIG"] {
         let Some(raw) = cache_env
             .get(var)
@@ -386,11 +402,24 @@ fn resolve_s3_client(cache_env: &Environment, allow_loopback_http: bool) -> Opti
         else {
             continue;
         };
-        if let Ok(cfg) = crate::json::parse(raw.as_bytes())
-            && cfg.get("backend").is_none()
+        let Ok(cfg) = crate::json::parse(raw.as_bytes()) else {
+            continue;
+        };
+        if cfg.get("backend").is_none()
             && let Ok(client) = S3Client::from_config(&cfg, allow_loopback_http)
         {
-            return Some(client);
+            return Some(CacheBackend::S3(client));
+        }
+        let mut single_env = cache_env.clone();
+        single_env.remove("BUILD_CACHE_STORAGE_CONFIG");
+        single_env.insert("STORAGE_CONFIG".into(), raw.to_owned());
+        if let Some(client) = GitHubBuildCacheClient::from_env(
+            &single_env,
+            github_api_base,
+            github_upload_base,
+            allow_loopback_http,
+        ) {
+            return Some(CacheBackend::GitHub(client));
         }
     }
     None
@@ -529,7 +558,39 @@ pub fn restore_with_options(
     allow_loopback_http: bool,
     cargo_prefix: &[&str],
 ) -> Result<CacheLookup> {
-    let Some(s3) = resolve_s3_client(cache_env, allow_loopback_http) else {
+    restore_with_endpoints(
+        src,
+        manifest,
+        root,
+        target_dir,
+        build_env,
+        cache_env,
+        "https://api.github.com",
+        "https://uploads.github.com",
+        allow_loopback_http,
+        cargo_prefix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn restore_with_endpoints(
+    src: &Path,
+    manifest: &Path,
+    root: &Path,
+    target_dir: &Path,
+    build_env: &Environment,
+    cache_env: &Environment,
+    github_api_base: &str,
+    github_upload_base: &str,
+    allow_loopback_http: bool,
+    cargo_prefix: &[&str],
+) -> Result<CacheLookup> {
+    let Some(backend) = resolve_cache_backend(
+        cache_env,
+        github_api_base,
+        github_upload_base,
+        allow_loopback_http,
+    ) else {
         return Ok(CacheLookup::Unavailable);
     };
     let mut rustc_args = cargo_prefix.to_vec();
@@ -543,9 +604,15 @@ pub fn restore_with_options(
         .prefix("native-target-restore-")
         .tempdir_in(root)
         .map_err(|_| "Native target cache restore workspace unavailable")?;
-    let Some((_, expected_sha)) =
-        s3.head_bounded(cache_env, work.path(), &key, MAX_NATIVE_TARGET_CACHE_BYTES)?
-    else {
+    let head = match &backend {
+        CacheBackend::S3(s3) => s3
+            .head_bounded(cache_env, work.path(), &key, MAX_NATIVE_TARGET_CACHE_BYTES)?
+            .map(|(_, sha)| ResolvedHead::S3(sha)),
+        CacheBackend::GitHub(gh) => gh
+            .head_bounded(cache_env, work.path(), &key, MAX_NATIVE_TARGET_CACHE_BYTES)?
+            .map(ResolvedHead::GitHub),
+    };
+    let Some(head) = head else {
         return Ok(CacheLookup::Miss(key));
     };
     // Materialize crates.io sources before touching restored .fingerprint mtimes.
@@ -555,14 +622,28 @@ pub fn restore_with_options(
     let _ = run_cmd_env(src, "cargo", &fetch_args, &rustc_tool_env(build_env), 300);
 
     let archive = work.path().join("native-target.tar.gz");
-    s3.get_file_to_path(
-        cache_env,
-        work.path(),
-        &key,
-        &archive,
-        Some(&expected_sha),
-        MAX_NATIVE_TARGET_CACHE_BYTES,
-    )?;
+    match (&backend, head) {
+        (CacheBackend::S3(s3), ResolvedHead::S3(expected_sha)) => {
+            s3.get_file_to_path(
+                cache_env,
+                work.path(),
+                &key,
+                &archive,
+                Some(&expected_sha),
+                MAX_NATIVE_TARGET_CACHE_BYTES,
+            )?;
+        }
+        (CacheBackend::GitHub(gh), ResolvedHead::GitHub(asset)) => {
+            gh.get_file_to_path(
+                cache_env,
+                work.path(),
+                &asset,
+                &archive,
+                MAX_NATIVE_TARGET_CACHE_BYTES,
+            )?;
+        }
+        _ => return Err("Native target cache backend mismatch"),
+    }
     let tree = work.path().join("tree");
     fs::create_dir(&tree).map_err(|_| "Cannot create extraction staging directory")?;
     let tar_env = clean_environment(cache_env);
@@ -721,7 +802,41 @@ pub fn save_with_options(
     allow_loopback_http: bool,
     cargo_prefix: &[&str],
 ) -> Result<bool> {
-    let Some(s3) = resolve_s3_client(cache_env, allow_loopback_http) else {
+    save_with_endpoints(
+        src,
+        manifest,
+        root,
+        target_dir,
+        build_env,
+        cache_env,
+        key,
+        "https://api.github.com",
+        "https://uploads.github.com",
+        allow_loopback_http,
+        cargo_prefix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_with_endpoints(
+    src: &Path,
+    manifest: &Path,
+    root: &Path,
+    target_dir: &Path,
+    build_env: &Environment,
+    cache_env: &Environment,
+    key: &str,
+    github_api_base: &str,
+    github_upload_base: &str,
+    allow_loopback_http: bool,
+    cargo_prefix: &[&str],
+) -> Result<bool> {
+    let Some(backend) = resolve_cache_backend(
+        cache_env,
+        github_api_base,
+        github_upload_base,
+        allow_loopback_http,
+    ) else {
         return Ok(false);
     };
     if marker_matches(target_dir, key) {
@@ -775,14 +890,27 @@ pub fn save_with_options(
     )
     .map_err(|_| "Native target cache compression failed")?;
     sha256_file(&archive, MAX_NATIVE_TARGET_CACHE_BYTES)?;
-    s3.put_file_immutable(
-        cache_env,
-        work.path(),
-        key,
-        &archive,
-        "application/gzip",
-        MAX_NATIVE_TARGET_CACHE_BYTES,
-    )?;
+    match &backend {
+        CacheBackend::S3(s3) => {
+            s3.put_file_immutable(
+                cache_env,
+                work.path(),
+                key,
+                &archive,
+                "application/gzip",
+                MAX_NATIVE_TARGET_CACHE_BYTES,
+            )?;
+        }
+        CacheBackend::GitHub(gh) => {
+            gh.put_file_immutable(
+                cache_env,
+                work.path(),
+                key,
+                &archive,
+                MAX_NATIVE_TARGET_CACHE_BYTES,
+            )?;
+        }
+    }
     fs::write(target_dir.join(KEY_MARKER_FILE), format!("{key}\n"))
         .map_err(|_| "Cannot write native target cache marker")?;
     Ok(true)
