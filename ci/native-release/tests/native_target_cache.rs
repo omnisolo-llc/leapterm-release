@@ -52,7 +52,9 @@ impl LoopbackS3Server {
             while !st.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let _ = handle_conn(&mut stream, &s);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -928,6 +930,9 @@ fn github_storage_config_saves_restores_reconciles_duplicate_drafts_and_fails_cl
         while !thread_stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let _ = handle_gh(stream, &thread_base, &thread_state);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
