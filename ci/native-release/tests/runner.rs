@@ -860,3 +860,36 @@ exec {inner} "$@"
         "fetch must retry immediately after first failure and succeed on attempt 2: {recorded}"
     );
 }
+
+#[test]
+fn private_task_dir_uses_deterministic_dir_and_falls_back_concurrently() {
+    let runner = tempfile::tempdir().unwrap();
+    let expected = runner.path().join("native-private-task");
+
+    let primary = leap_release_launcher::launch::PrivateTaskDir::create(runner.path()).unwrap();
+    assert_eq!(primary.path(), expected);
+    assert!(primary.path().is_dir());
+
+    let concurrent = leap_release_launcher::launch::PrivateTaskDir::create(runner.path()).unwrap();
+    let concurrent_path = concurrent.path().to_path_buf();
+    assert_ne!(concurrent_path, expected);
+    assert_eq!(concurrent_path.parent(), Some(runner.path()));
+    assert!(
+        concurrent_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("native-private-task-"))
+    );
+
+    drop(concurrent);
+    assert!(!concurrent_path.exists());
+    assert!(expected.exists());
+
+    drop(primary);
+    assert!(!expected.exists());
+
+    let reused = leap_release_launcher::launch::PrivateTaskDir::create(runner.path()).unwrap();
+    assert_eq!(reused.path(), expected);
+    drop(reused);
+    assert!(!expected.exists());
+}

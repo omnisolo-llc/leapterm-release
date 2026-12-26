@@ -299,7 +299,11 @@ pub fn trusted_ci_cache_environment(
 
 fn native_target_cache_env(env: &Environment) -> Environment {
     let mut cache_env = clean_environment(env);
-    for key in ["BUILD_CACHE_STORAGE_CONFIG", "STORAGE_CONFIG"] {
+    for key in [
+        "BUILD_CACHE_STORAGE_CONFIG",
+        "STORAGE_CONFIG",
+        "SOURCE_REPOSITORY",
+    ] {
         if let Some(value) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             cache_env.insert(key.into(), value.to_owned());
         }
@@ -715,7 +719,9 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
             &request,
             &mut bootstrap,
         );
-        if let Some((ci_cache, cache_env)) = cache_session
+        if ci_outcome.is_err() {
+            println!("Native pre-release CI phase: private-cache-save (skipped: stage failed)");
+        } else if let Some((ci_cache, cache_env)) = cache_session
             && fs::symlink_metadata(&ci_cache)
                 .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
         {

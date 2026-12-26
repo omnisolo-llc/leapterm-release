@@ -486,6 +486,21 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert_eq!(stage_shards["web"].0, 2);
     assert_eq!(stage_shards["packaging"].0, 2);
 
+    let resolve_source_step = parsed["jobs"]["resolve_nightly"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|s| s["run"].as_str() == Some("bash ci/native-release/run.sh resolve-nightly-source"))
+        .expect("missing resolve-nightly-source step");
+    assert_eq!(
+        resolve_source_step["env"]["STORAGE_CONFIG"].as_str(),
+        Some("${{ secrets.STORAGE_CONFIG }}")
+    );
+    assert_eq!(
+        resolve_source_step["env"]["BUILD_CACHE_STORAGE_CONFIG"].as_str(),
+        Some("${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}")
+    );
+
     // Verify source_ci_gate conditional public toolchain caches (exact keys, zero restore-keys) and diagnostic retention.
     let gate_steps = parsed["jobs"]["source_ci_gate"]["steps"]
         .as_sequence()
