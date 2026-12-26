@@ -246,7 +246,10 @@ fn desktop_check<'a>(
             if command == "verify-build"
                 && request.run_test
                 && !request.preview_windows_self_sign
-                && matches!(required(env, "RELEASE_TARGET")?, "windows" | "macos") =>
+                && matches!(
+                    required(env, "RELEASE_TARGET")?,
+                    "windows" | "macos" | "ios"
+                ) =>
         {
             Ok(Some(check))
         }
@@ -267,7 +270,7 @@ fn desktop_jobs_require_verify_build_with_tests_and_no_preview() {
     .unwrap();
     for build_only in [true, false] {
         request.build_only = build_only;
-        for target in ["windows", "macos"] {
+        for target in ["windows", "macos", "ios"] {
             env.insert("RELEASE_TARGET".into(), target.into());
             for job in ["package", "native", "flutter"] {
                 env.insert("LEAP_DESKTOP_CHECK".into(), job.into());
@@ -286,7 +289,7 @@ fn desktop_jobs_require_verify_build_with_tests_and_no_preview() {
     request.run_test = false;
     assert!(desktop_check(&env, "verify-build", &request).is_err());
     request.run_test = true;
-    env.insert("RELEASE_TARGET".into(), "ios".into());
+    env.insert("RELEASE_TARGET".into(), "android".into());
     assert!(desktop_check(&env, "verify-build", &request).is_err());
     env.insert("LEAP_DESKTOP_CHECK".into(), "full".into());
     assert_eq!(desktop_check(&env, "verify-build", &request).unwrap(), None);

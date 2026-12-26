@@ -63,6 +63,8 @@ fn option1_publication_keeps_the_test_matrix_decoupled_and_requires_native_publi
             "android_track",
             "web_track",
             "ios_track",
+            "ios_native_checks",
+            "ios_flutter_checks",
             "option1_signatures",
         ])
     );
@@ -118,6 +120,8 @@ fn option1_publication_keeps_the_test_matrix_decoupled_and_requires_native_publi
             "android_track",
             "web_track",
             "ios_track",
+            "ios_native_checks",
+            "ios_flutter_checks",
         ])
     );
     assert_eq!(signing["environment"].as_str(), Some("package-signing"));
@@ -245,6 +249,8 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                     "android_track",
                     "web_track",
                     "ios_track",
+                    "ios_native_checks",
+                    "ios_flutter_checks",
                     "option1_signatures",
                 ])
             );
@@ -265,11 +271,15 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                     "android_track",
                     "web_track",
                     "ios_track",
+                    "ios_native_checks",
+                    "ios_flutter_checks",
                 ])
             );
         } else if name == "promote_ios_partial" {
             assert!(condition.contains("inputs.release_route == 'option1'"));
             assert!(condition.contains("needs.ios_track.result == 'success'"));
+            assert!(condition.contains("needs.ios_native_checks.result == 'success'"));
+            assert!(condition.contains("needs.ios_flutter_checks.result == 'success'"));
             assert!(!condition.contains("needs.publish.result"));
             assert!(condition.contains("!inputs.build_only"));
             assert!(condition.contains("!cancelled()"));
@@ -279,6 +289,8 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                 | "windows_flutter_checks"
                 | "macos_native_checks"
                 | "macos_flutter_checks"
+                | "ios_native_checks"
+                | "ios_flutter_checks"
         ) {
             assert!(condition.contains("inputs.run_test"));
             assert!(condition.contains("!inputs.preview_windows_self_sign"));
@@ -352,6 +364,8 @@ fn every_public_workflow_uses_native_launch_and_contracts_without_legacy_runtime
                     | "windows_flutter_checks"
                     | "macos_native_checks"
                     | "macos_flutter_checks"
+                    | "ios_native_checks"
+                    | "ios_flutter_checks"
             )
         {
             "verify-build"
@@ -433,6 +447,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
         ("macos_track", vec!["resolve"]),
         ("android_track", vec!["resolve"]),
         ("web_track", vec!["resolve"]),
+        ("ios_native_checks", vec!["resolve"]),
+        ("ios_flutter_checks", vec!["resolve"]),
         ("ios_track", vec!["resolve"]),
         ("validate", vec!["resolve", "integration"]),
         ("downloads", vec!["resolve", "validate"]),
@@ -536,6 +552,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 "android_track",
                 "web_track",
                 "ios_track",
+                "ios_native_checks",
+                "ios_flutter_checks",
                 "option1_signatures",
             ],
         ),
@@ -554,11 +572,19 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 "android_track",
                 "web_track",
                 "ios_track",
+                "ios_native_checks",
+                "ios_flutter_checks",
             ],
         ),
         (
             "promote_ios_partial",
-            vec!["resolve", "launcher_contracts", "ios_track"],
+            vec![
+                "resolve",
+                "launcher_contracts",
+                "ios_track",
+                "ios_native_checks",
+                "ios_flutter_checks",
+            ],
         ),
     ];
     assert_eq!(jobs.as_mapping().unwrap().len(), edges.len());
@@ -577,6 +603,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 | "windows_flutter_checks"
                 | "macos_native_checks"
                 | "macos_flutter_checks"
+                | "ios_native_checks"
+                | "ios_flutter_checks"
         ) {
             assert!(condition.contains("inputs.run_test && !inputs.preview_windows_self_sign"));
             assert!(!condition.contains("inputs.build_only"));
@@ -604,6 +632,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
     assert!(signing_if.contains("needs.windows_flutter_checks.result == 'success'"));
     assert!(signing_if.contains("needs.macos_native_checks.result == 'success'"));
     assert!(signing_if.contains("needs.macos_flutter_checks.result == 'success'"));
+    assert!(signing_if.contains("needs.ios_native_checks.result == 'success'"));
+    assert!(signing_if.contains("needs.ios_flutter_checks.result == 'success'"));
     assert!(signing_if.contains(
         "(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))"
     ));
@@ -614,6 +644,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
     assert!(publish.contains("needs.windows_flutter_checks.result == 'success'"));
     assert!(publish.contains("needs.macos_native_checks.result == 'success'"));
     assert!(publish.contains("needs.macos_flutter_checks.result == 'success'"));
+    assert!(publish.contains("needs.ios_native_checks.result == 'success'"));
+    assert!(publish.contains("needs.ios_flutter_checks.result == 'success'"));
     assert!(publish.contains(
         "(needs.launcher_contracts.result == 'success' || (needs.launcher_contracts.result == 'skipped' && !inputs.run_test))"
     ));
@@ -1836,7 +1868,7 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
 #[test]
 fn desktop_verification_runs_three_required_jobs_without_signing_or_preview_secrets() {
     let release = workflow("release");
-    for os in ["windows", "macos"] {
+    for os in ["windows", "macos", "ios"] {
         let track = &release["jobs"][format!("{os}_track")];
         let native_checks = &release["jobs"][format!("{os}_native_checks")];
         let flutter_checks = &release["jobs"][format!("{os}_flutter_checks")];
