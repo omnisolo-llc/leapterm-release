@@ -1292,6 +1292,7 @@ pub(crate) fn build_release_cli(
     }
     let cache_lookup =
         crate::native_target_cache::restore(src, &manifest, root, &target_dir, &build, cache_env);
+    log_native_cache_lookup(&cache_lookup);
     println!("Native release phase: native-tool-build");
     process::run(
         Path::new("cargo"),
@@ -1315,7 +1316,7 @@ pub(crate) fn build_release_cli(
         return Err("Native release executable missing");
     }
     if let Ok(crate::native_target_cache::CacheLookup::Miss(ref key)) = cache_lookup {
-        let _ = crate::native_target_cache::save(
+        log_native_cache_save(crate::native_target_cache::save(
             src,
             &manifest,
             root,
@@ -1323,9 +1324,34 @@ pub(crate) fn build_release_cli(
             &build,
             cache_env,
             key,
-        );
+        ));
     }
     Ok((binary, build))
+}
+
+fn log_native_cache_lookup(lookup: &Result<crate::native_target_cache::CacheLookup>) {
+    match lookup {
+        Ok(crate::native_target_cache::CacheLookup::Hit(_)) => {
+            println!("Native release phase: native-target-cache (hit)");
+        }
+        Ok(crate::native_target_cache::CacheLookup::Miss(_)) => {
+            println!("Native release phase: native-target-cache (miss)");
+        }
+        Ok(crate::native_target_cache::CacheLookup::Unavailable) => {}
+        Err(err) => {
+            eprintln!("Native release warning: native-target-cache restore failed: {err}");
+        }
+    }
+}
+
+fn log_native_cache_save(saved: Result<bool>) {
+    match saved {
+        Ok(true) => println!("Native release phase: native-target-cache (saved)"),
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("Native release warning: native-target-cache save failed: {err}");
+        }
+    }
 }
 
 /// The caller must establish fresh CI authority and acquire the exact source
@@ -1561,18 +1587,7 @@ fn build_native_stage(
     }
     let cache_lookup =
         crate::native_target_cache::restore(src, &manifest, root, &target_dir, &build, env);
-    match &cache_lookup {
-        Ok(crate::native_target_cache::CacheLookup::Hit(_)) => {
-            println!("Native release phase: native-target-cache (hit)");
-        }
-        Ok(crate::native_target_cache::CacheLookup::Miss(_)) => {
-            println!("Native release phase: native-target-cache (miss)");
-        }
-        Ok(crate::native_target_cache::CacheLookup::Unavailable) => {}
-        Err(err) => {
-            eprintln!("Native release warning: native-target-cache restore failed: {err}");
-        }
-    }
+    log_native_cache_lookup(&cache_lookup);
     println!("Native release phase: native-tool-build");
     process::run(
         Path::new("cargo"),
@@ -1598,14 +1613,15 @@ fn build_native_stage(
         return Err("Native release executable missing");
     }
     if let Ok(crate::native_target_cache::CacheLookup::Miss(ref key)) = cache_lookup {
-        match crate::native_target_cache::save(src, &manifest, root, &target_dir, &build, env, key)
-        {
-            Ok(true) => println!("Native release phase: native-target-cache (saved)"),
-            Ok(false) => {}
-            Err(err) => {
-                eprintln!("Native release warning: native-target-cache save failed: {err}");
-            }
-        }
+        log_native_cache_save(crate::native_target_cache::save(
+            src,
+            &manifest,
+            root,
+            &target_dir,
+            &build,
+            env,
+            key,
+        ));
     }
     #[cfg(unix)]
     {

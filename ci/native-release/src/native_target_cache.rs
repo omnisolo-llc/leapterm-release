@@ -17,7 +17,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub const MAX_NATIVE_TARGET_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_NATIVE_TARGET_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_STAGED_NATIVE_TARGET_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const KEY_MARKER_FILE: &str = ".native-target-release.key";
 const MAX_STAGED_FILES: usize = 120_000;
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -449,7 +450,12 @@ fn run_cmd_env(
     )
 }
 
-fn validate_extracted_tree(root: &Path, dir: &Path) -> Result<()> {
+fn validate_extracted_tree(
+    root: &Path,
+    dir: &Path,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<()> {
     for entry in fs::read_dir(dir).map_err(|_| "Cannot inspect extracted native cache")? {
         let path = entry.map_err(|_| "Cannot read extracted entry")?.path();
         let meta = fs::symlink_metadata(&path).map_err(|_| "Unsafe extracted entry")?;
@@ -472,7 +478,13 @@ fn validate_extracted_tree(root: &Path, dir: &Path) -> Result<()> {
             return Err("Unexpected release subdir in native target cache");
         }
         if meta.is_dir() {
-            validate_extracted_tree(root, &path)?;
+            validate_extracted_tree(root, &path, files, bytes)?;
+        } else {
+            *files += 1;
+            *bytes = bytes.saturating_add(meta.len());
+            if *files > MAX_STAGED_FILES || *bytes > MAX_STAGED_NATIVE_TARGET_CACHE_BYTES {
+                return Err("Extracted native target cache exceeds size limit");
+            }
         }
     }
     Ok(())
@@ -652,10 +664,12 @@ pub fn restore_with_endpoints(
         "tar",
         &["-xzf", "native-target.tar.gz", "-C", "tree"],
         &tar_env,
-        180,
+        300,
     )
     .map_err(|_| "Native target cache extraction failed")?;
-    validate_extracted_tree(&tree, &tree)?;
+    let mut extracted_files = 0usize;
+    let mut extracted_bytes = 0u64;
+    validate_extracted_tree(&tree, &tree, &mut extracted_files, &mut extracted_bytes)?;
 
     let src_release = tree.join("release");
     if src_release.is_dir() {
@@ -739,6 +753,16 @@ fn is_local_entry(name: &str, local_idents: &BTreeSet<String>) -> bool {
 }
 
 fn copy_filtered_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> Result<()> {
+    copy_filtered_tree_with_limit(src, dst, files, bytes, MAX_STAGED_NATIVE_TARGET_CACHE_BYTES)
+}
+
+fn copy_filtered_tree_with_limit(
+    src: &Path,
+    dst: &Path,
+    files: &mut usize,
+    bytes: &mut u64,
+    max_bytes: u64,
+) -> Result<()> {
     let meta = fs::symlink_metadata(src).map_err(|_| "Cannot inspect staged artifact")?;
     if guards::reparse(&meta) {
         return Ok(());
@@ -749,7 +773,7 @@ fn copy_filtered_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64
         }
         *files += 1;
         *bytes = bytes.saturating_add(meta.len());
-        if *files > MAX_STAGED_FILES || *bytes > MAX_NATIVE_TARGET_CACHE_BYTES {
+        if *files > MAX_STAGED_FILES || *bytes > max_bytes {
             return Err("Staged native target cache exceeds size limit");
         }
         if let Some(parent) = dst.parent() {
@@ -762,7 +786,13 @@ fn copy_filtered_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64
         fs::create_dir_all(dst).map_err(|_| "Cannot create staged cache directory")?;
         for entry in fs::read_dir(src).map_err(|_| "Cannot read target directory")? {
             let entry = entry.map_err(|_| "Cannot read target entry")?;
-            copy_filtered_tree(&entry.path(), &dst.join(entry.file_name()), files, bytes)?;
+            copy_filtered_tree_with_limit(
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                files,
+                bytes,
+                max_bytes,
+            )?;
         }
     }
     Ok(())
@@ -886,7 +916,7 @@ pub fn save_with_endpoints(
         "tar",
         &["-czf", "native-target.tar.gz", "-C", "tree", "."],
         &tar_env,
-        180,
+        300,
     )
     .map_err(|_| "Native target cache compression failed")?;
     sha256_file(&archive, MAX_NATIVE_TARGET_CACHE_BYTES)?;
@@ -914,4 +944,32 @@ pub fn save_with_endpoints(
     fs::write(target_dir.join(KEY_MARKER_FILE), format!("{key}\n"))
         .map_err(|_| "Cannot write native target cache marker")?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_filtered_tree_enforces_staged_limit_and_skips_ilk() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.rlib"), [1u8; 8]).unwrap();
+        fs::write(src.join("ignored.ilk"), [2u8; 64]).unwrap();
+
+        let (mut files, mut bytes) = (0usize, 0u64);
+        copy_filtered_tree_with_limit(&src, &dst, &mut files, &mut bytes, 8).unwrap();
+        assert_eq!((files, bytes), (1, 8));
+        assert!(dst.join("a.rlib").is_file());
+        assert!(!dst.join("ignored.ilk").exists());
+
+        let dst_over = dir.path().join("dst-over");
+        let (mut files_over, mut bytes_over) = (0usize, 0u64);
+        let err =
+            copy_filtered_tree_with_limit(&src, &dst_over, &mut files_over, &mut bytes_over, 7)
+                .unwrap_err();
+        assert_eq!(err, "Staged native target cache exceeds size limit");
+    }
 }

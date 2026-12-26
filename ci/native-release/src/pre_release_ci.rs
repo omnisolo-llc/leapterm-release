@@ -698,8 +698,8 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
                         println!("Native pre-release CI phase: private-cache-restore (ok)");
                     }
                 }
-                Err(_) => {
-                    println!("Native pre-release CI phase: private-cache-restore (skipped)");
+                Err(err) => {
+                    println!("Native pre-release CI phase: private-cache-restore (skipped: {err})");
                 }
             }
             parent.insert(
@@ -756,8 +756,8 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
                         println!("Native pre-release CI phase: private-cache-save (ok)");
                     }
                 }
-                Err(_) => {
-                    println!("Native pre-release CI phase: private-cache-save (skipped)");
+                Err(err) => {
+                    println!("Native pre-release CI phase: private-cache-save (skipped: {err})");
                 }
             }
         }

@@ -503,10 +503,16 @@ impl GitHubBuildCacheClient {
         }
         let name = Self::asset_name(key);
         let release_id = self.ensure_draft(env, work)?;
+        // Tarballs built for the same key on concurrent runners differ in file
+        // mtimes/gzip bytes; keep any already-verified uploaded asset rather
+        // than deleting and racing another writer or reader.
+        let already_uploaded = |existing: &GitHubCachedAsset| {
+            existing.state == "uploaded" && !existing.sha256.is_empty()
+        };
         if let Some(existing) =
             self.find_asset_in_release(env, work, release_id, &name, max_bytes)?
         {
-            if existing.state == "uploaded" && existing.sha256 == sha && existing.size == size {
+            if already_uploaded(&existing) {
                 return Ok(());
             }
             self.delete_asset(env, work, existing.asset_id);
@@ -539,10 +545,7 @@ impl GitHubBuildCacheClient {
                 if let Some(existing) =
                     self.find_asset_in_release(env, work, release_id, &name, max_bytes)?
                 {
-                    if existing.state == "uploaded"
-                        && existing.sha256 == sha
-                        && existing.size == size
-                    {
+                    if already_uploaded(&existing) {
                         return Ok(());
                     }
                     self.delete_asset(env, work, existing.asset_id);
@@ -551,10 +554,7 @@ impl GitHubBuildCacheClient {
                 if let Some(existing) =
                     self.find_asset_in_release(env, work, release_id, &name, max_bytes)?
                 {
-                    if existing.state == "uploaded"
-                        && existing.sha256 == sha
-                        && existing.size == size
-                    {
+                    if already_uploaded(&existing) {
                         return Ok(());
                     }
                     self.delete_asset(env, work, existing.asset_id);
