@@ -1224,3 +1224,148 @@ fn save_and_restore_accept_uncompressed_tree_above_512_mib_when_archive_fits() {
     assert_eq!(restored, CacheLookup::Hit(key));
     assert_eq!(fs::metadata(&large).unwrap().len(), LARGE_LEN);
 }
+
+#[test]
+fn save_succeeds_offline_with_unfetched_registry_deps_and_excludes_local_path_crates() {
+    let server = LoopbackS3Server::start();
+    let temp = tempfile::tempdir().unwrap();
+    let base = strip_verbatim(temp.path().canonicalize().unwrap());
+    let root = base.join("work");
+    let cargo_home = root.join("empty-cargo-home");
+    let target_dir = root.join("native-target");
+    let deps_dir = target_dir.join("release/deps");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::create_dir_all(&deps_dir).unwrap();
+    let (src, cli) = create_real_vendored_workspace(&base);
+
+    // Add a transitive local path crate inside a multi-member workspace to
+    // verify only the referenced crate is excluded (not unrelated siblings).
+    let sub_ws = src.join("sub-ws");
+    let leaf = sub_ws.join("crates/local-leaf");
+    let sibling = sub_ws.join("crates/unrelated-sibling");
+    fs::create_dir_all(leaf.join("src")).unwrap();
+    fs::create_dir_all(sibling.join("src")).unwrap();
+    fs::write(
+        sub_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/local-leaf\", \"crates/unrelated-sibling\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        leaf.join("Cargo.toml"),
+        "[package]\nname = \"local-leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(leaf.join("src/lib.rs"), "pub fn leaf() -> u8 { 1 }\n").unwrap();
+    fs::write(
+        sibling.join("Cargo.toml"),
+        "[package]\nname = \"unrelated-sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(sibling.join("src/lib.rs"), "pub fn sib() -> u8 { 2 }\n").unwrap();
+    fs::write(
+        src.join("local-deps/local-proto/Cargo.toml"),
+        "[package]\nname = \"api-protocol\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nlocal-leaf = { path = \"../../sub-ws/crates/local-leaf\" }\n",
+    )
+    .unwrap();
+
+    // Remove vendored sources so registry crates are unfetched (reproducing
+    // cross-platform or dev dependencies skipped by `cargo build --release`).
+    fs::remove_file(src.join(".cargo/config.toml")).unwrap();
+    fs::remove_dir_all(src.join("vendor")).unwrap();
+    let manifest = cli.join("Cargo.toml");
+
+    let os_clean = leap_release_launcher::clean_environment(&std::env::vars().collect());
+    let mut build_env = os_clean.clone();
+    build_env.insert("HOME".into(), root.to_string_lossy().into_owned());
+    build_env.insert(
+        "CARGO_HOME".into(),
+        cargo_home.to_string_lossy().into_owned(),
+    );
+    let mut cache_env = os_clean;
+    cache_env.insert("STORAGE_CONFIG".into(), server.storage_config_json());
+
+    // Confirm plain offline `cargo metadata` (without `--no-deps`) indeed fails.
+    let probe = Command::new("cargo")
+        .current_dir(&src)
+        .env_clear()
+        .envs(&build_env)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(!probe.status.success());
+
+    let vv = read_rustc_vv(&src, &build_env, &["-Vv"]).unwrap();
+    let key = compute_key_with_rustc(&src, &manifest, &target_dir, &build_env, &vv).unwrap();
+
+    fs::write(deps_dir.join("libext_dep-0123456789abcdef.rlib"), b"ext").unwrap();
+    fs::write(
+        deps_dir.join("libunrelated_sibling-0123456789abcdef.rlib"),
+        b"sib",
+    )
+    .unwrap();
+    fs::write(
+        deps_dir.join("libleap_release-0123456789abcdef.rlib"),
+        b"cli",
+    )
+    .unwrap();
+    fs::write(
+        deps_dir.join("libapi_protocol-0123456789abcdef.rlib"),
+        b"proto",
+    )
+    .unwrap();
+    fs::write(
+        deps_dir.join("liblocal_leaf-0123456789abcdef.rlib"),
+        b"leaf",
+    )
+    .unwrap();
+
+    let saved = save_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &cache_env,
+        &key,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(saved);
+
+    fs::remove_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    let restored = restore_with_options(
+        &src,
+        &manifest,
+        &root,
+        &target_dir,
+        &build_env,
+        &cache_env,
+        true,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(restored, CacheLookup::Hit(key));
+    let restored_names: Vec<String> = fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+        .collect();
+    assert!(restored_names.iter().any(|n| n.contains("ext_dep")));
+    assert!(
+        restored_names
+            .iter()
+            .any(|n| n.contains("unrelated_sibling"))
+    );
+    assert!(!restored_names.iter().any(|n| n.contains("leap_release")));
+    assert!(!restored_names.iter().any(|n| n.contains("api_protocol")));
+    assert!(!restored_names.iter().any(|n| n.contains("local_leaf")));
+}

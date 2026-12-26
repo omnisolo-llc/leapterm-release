@@ -695,29 +695,69 @@ fn discover_local_idents(
     build_env: &Environment,
     cargo_prefix: &[&str],
 ) -> Result<BTreeSet<String>> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(src)
-        .env_clear()
-        .envs(rustc_tool_env(build_env));
-    cmd.args(cargo_prefix)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--locked",
-            "--offline",
-            "--manifest-path",
-        ])
-        .arg(manifest);
-    let output = cmd.output().map_err(|_| "Failed to run cargo metadata")?;
-    if !output.status.success() {
-        return Err("cargo metadata failed during native target cache save");
+    const MAX_LOCAL_MANIFESTS: usize = 256;
+    let canon_src = strip_verbatim(
+        fs::canonicalize(src).map_err(|_| "Cannot resolve source directory for cache save")?,
+    );
+    let canon_root = strip_verbatim(
+        fs::canonicalize(manifest).map_err(|_| "Cannot resolve manifest for cache save")?,
+    );
+    if !canon_root.starts_with(&canon_src) {
+        return Err("Manifest escapes source tree");
     }
-    let parsed: Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "Invalid cargo metadata JSON")?;
+    let tool_env = rustc_tool_env(build_env);
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![canon_root.clone()];
     let mut idents = BTreeSet::new();
-    if let Some(packages) = parsed["packages"].as_array() {
-        for pkg in packages.iter().filter(|p| p["source"].is_null()) {
+
+    while let Some(current) = queue.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_LOCAL_MANIFESTS {
+            return Err("Too many local manifests during native target cache save");
+        }
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&canon_src).env_clear().envs(&tool_env);
+        cmd.args(cargo_prefix)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--no-deps",
+                "--manifest-path",
+            ])
+            .arg(&current);
+        let output = cmd.output().map_err(|_| "Failed to run cargo metadata")?;
+        if !output.status.success() {
+            return Err("cargo metadata failed during native target cache save");
+        }
+        let parsed: Value =
+            serde_json::from_slice(&output.stdout).map_err(|_| "Invalid cargo metadata JSON")?;
+        let Some(packages) = parsed["packages"].as_array() else {
+            continue;
+        };
+        let local_pkgs: Vec<&Value> = packages.iter().filter(|p| p["source"].is_null()).collect();
+        let exact: Vec<&Value> = local_pkgs
+            .iter()
+            .copied()
+            .filter(|p| {
+                p["manifest_path"]
+                    .as_str()
+                    .and_then(|s| fs::canonicalize(s).ok())
+                    .map(strip_verbatim)
+                    .is_some_and(|m| m == current)
+            })
+            .collect();
+        let selected = if !exact.is_empty() {
+            exact
+        } else if current == canon_root {
+            local_pkgs
+        } else {
+            Vec::new()
+        };
+        for pkg in selected {
             if let Some(name) = pkg["name"].as_str() {
                 idents.insert(name.replace('-', "_"));
             }
@@ -725,6 +765,26 @@ fn discover_local_idents(
                 for target in targets {
                     if let Some(name) = target["name"].as_str() {
                         idents.insert(name.replace('-', "_"));
+                    }
+                }
+            }
+            if let Some(deps) = pkg["dependencies"].as_array() {
+                for dep in deps {
+                    let Some(dep_path) = dep["path"].as_str() else {
+                        continue;
+                    };
+                    let candidate = Path::new(dep_path).join("Cargo.toml");
+                    let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                        continue;
+                    };
+                    if !meta.is_file() || guards::reparse(&meta) {
+                        continue;
+                    }
+                    if let Ok(raw_dep) = fs::canonicalize(&candidate) {
+                        let canon_dep = strip_verbatim(raw_dep);
+                        if canon_dep.starts_with(&canon_src) && !visited.contains(&canon_dep) {
+                            queue.push(canon_dep);
+                        }
                     }
                 }
             }
