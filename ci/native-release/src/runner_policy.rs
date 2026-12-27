@@ -745,6 +745,7 @@ pub fn reviewed_public_toolchain_cache(
         (
             "release.yml",
             "linux_track"
+                | "linux_flutter_checks"
                 | "windows_track"
                 | "windows_flutter_checks"
                 | "macos_track"
@@ -991,6 +992,7 @@ impl Audit {
                     ("verify", "android-ndk"),
                     ("verify", "playwright-chromium"),
                     ("linux_track", "flutter-sdk"),
+                    ("linux_flutter_checks", "flutter-sdk"),
                     ("windows_track", "flutter-sdk"),
                     ("windows_flutter_checks", "flutter-sdk"),
                     ("macos_track", "flutter-sdk"),

@@ -237,7 +237,7 @@ fn full_release_split_flutter_and_native_checks_allow_empty_build_config_unlike_
     base.insert("BUILD_CONFIG".into(), "{}".into());
     base.insert("STORAGE_CONFIG".into(), "{}".into());
 
-    for target in ["windows", "macos", "ios"] {
+    for target in ["linux", "windows", "macos", "ios"] {
         for check in ["native", "flutter"] {
             let mut check_env = base.clone();
             check_env.insert("RELEASE_TARGET".into(), target.into());
@@ -272,7 +272,7 @@ fn full_release_split_flutter_and_native_checks_allow_empty_build_config_unlike_
         }
     }
 
-    for non_split_target in ["linux", "android", "web"] {
+    for non_split_target in ["android", "web"] {
         let mut bad_target = base.clone();
         bad_target.insert("RELEASE_TARGET".into(), non_split_target.into());
         bad_target.insert("LEAP_DESKTOP_CHECK".into(), "flutter".into());
