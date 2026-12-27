@@ -1168,6 +1168,7 @@ jobs:
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
           BUILD_CONFIG: ${{ !inputs.build_only && secrets.BUILD_CONFIG || '{}' }}
           SIGNING_CONFIG: ${{ !inputs.build_only && secrets.IOS_SIGNING_CONFIG || '' }}
+          IOS_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ !inputs.build_only && secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 || '' }}
           APPLE_CONFIG: ${{ !inputs.build_only && secrets.APPLE_CONFIG || '' }}
           STORAGE_CONFIG: ${{ !inputs.build_only && secrets.STORAGE_CONFIG || '' }}
           BUILD_CACHE_STORAGE_CONFIG: ${{ secrets.BUILD_CACHE_STORAGE_CONFIG }}
@@ -1447,6 +1448,7 @@ jobs:
           SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
           SIGNING_CONFIG: ${{ secrets.IOS_SIGNING_CONFIG }}
+          IOS_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 }}
           APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
@@ -1564,6 +1566,7 @@ jobs:
           SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
           SIGNING_CONFIG: ${{ secrets.IOS_SIGNING_CONFIG }}
+          IOS_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 }}
           APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
@@ -1826,6 +1829,7 @@ jobs:
           SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
           SIGNING_CONFIG: ${{ secrets.IOS_SIGNING_CONFIG }}
+          IOS_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 }}
           APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
           DIAGNOSTICS_PUBLIC_KEY: ${{ secrets.DIAGNOSTICS_PUBLIC_KEY }}
@@ -2226,6 +2230,7 @@ jobs:
           SOURCE_SUBMODULE_DEPLOY_KEY_BASE64: ${{ secrets.SOURCE_SUBMODULE_DEPLOY_KEY_BASE64 }}
           BUILD_CONFIG: ${{ secrets.BUILD_CONFIG }}
           SIGNING_CONFIG: ${{ secrets.IOS_SIGNING_CONFIG }}
+          IOS_WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 }}
           APPLE_CONFIG: ${{ secrets.APPLE_CONFIG }}
           STORAGE_CONFIG: ${{ secrets.STORAGE_CONFIG }}
           GH_TOKEN: ${{ github.token }}

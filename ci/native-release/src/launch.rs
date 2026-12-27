@@ -163,6 +163,7 @@ pub fn task_environment(parent: &Environment) -> Environment {
                 | "STORAGE_CONFIG"
                 | "BUILD_CACHE_STORAGE_CONFIG"
                 | "SIGNING_CONFIG"
+                | "IOS_WIDGET_PROVISIONING_PROFILE_BASE64"
                 | "DOWNLOAD_CONFIG"
                 | "APPLE_CONFIG"
                 | "RELEASE_CONFIG"
@@ -1695,6 +1696,7 @@ fn build_native_stage(
             )?;
             if crate::private_final_archive::command(command) {
                 task.remove("SIGNING_CONFIG");
+                task.remove("IOS_WIDGET_PROVISIONING_PROFILE_BASE64");
                 task.remove("APPLE_CONFIG");
             }
             if request.preview_windows_self_sign && required(env, "RELEASE_TARGET")? == "windows" {
@@ -1738,6 +1740,7 @@ fn build_native_stage(
             } else if *command == "prepare-publication" {
                 crate::publication_candidates::request(env)?;
                 task.remove("SIGNING_CONFIG");
+                task.remove("IOS_WIDGET_PROVISIONING_PROFILE_BASE64");
                 task.remove("APPLE_CONFIG");
                 let publication = crate::publication_candidates::directory(env)?;
                 if fs::symlink_metadata(&publication).is_ok() {

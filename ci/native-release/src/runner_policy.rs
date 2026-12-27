@@ -153,6 +153,16 @@ fn candidate_identity(env: &Value, target: &str, role: CandidateRole) -> bool {
                     || (role == CandidateRole::Sign
                         && value.as_str() == Some("${{ secrets.PACKAGE_SIGNING_CONFIG }}"))
             }
+            "IOS_WIDGET_PROVISIONING_PROFILE_BASE64" => {
+                role == CandidateRole::Produce
+                    && matches!(
+                        value.as_str(),
+                        Some(
+                            "${{ !inputs.build_only && secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 || '' }}"
+                                | ""
+                        )
+                    )
+            }
             "APPLE_CONFIG" => {
                 role == CandidateRole::Produce
                     && matches!(
