@@ -156,7 +156,7 @@ jobs:
     if: ${{ !cancelled() && needs.policy.result == 'success' && needs.resolve_nightly.result == 'success' && needs.resolve_nightly.outputs.skip_duplicate != 'true' && needs.resolve_nightly.outputs.already_verified != 'true' && github.repository == 'omnisolo-llc/leapterm-release' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
-      max-parallel: 40
+      max-parallel: 48
       matrix:
         include:
           - stage: source
@@ -191,89 +191,109 @@ jobs:
             scope: nightly-ci-rust-4-of-4
           - stage: flutter-vm
             shard_index: 0
-            shard_count: 17
-            label: flutter-vm (1/17)
-            scope: nightly-ci-flutter-vm-1-of-17
+            shard_count: 21
+            label: flutter-vm (1/21)
+            scope: nightly-ci-flutter-vm-1-of-21
           - stage: flutter-vm
             shard_index: 1
-            shard_count: 17
-            label: flutter-vm (2/17)
-            scope: nightly-ci-flutter-vm-2-of-17
+            shard_count: 21
+            label: flutter-vm (2/21)
+            scope: nightly-ci-flutter-vm-2-of-21
           - stage: flutter-vm
             shard_index: 2
-            shard_count: 17
-            label: flutter-vm (3/17)
-            scope: nightly-ci-flutter-vm-3-of-17
+            shard_count: 21
+            label: flutter-vm (3/21)
+            scope: nightly-ci-flutter-vm-3-of-21
           - stage: flutter-vm
             shard_index: 3
-            shard_count: 17
-            label: flutter-vm (4/17)
-            scope: nightly-ci-flutter-vm-4-of-17
+            shard_count: 21
+            label: flutter-vm (4/21)
+            scope: nightly-ci-flutter-vm-4-of-21
           - stage: flutter-vm
             shard_index: 4
-            shard_count: 17
-            label: flutter-vm (5/17)
-            scope: nightly-ci-flutter-vm-5-of-17
+            shard_count: 21
+            label: flutter-vm (5/21)
+            scope: nightly-ci-flutter-vm-5-of-21
           - stage: flutter-vm
             shard_index: 5
-            shard_count: 17
-            label: flutter-vm (6/17)
-            scope: nightly-ci-flutter-vm-6-of-17
+            shard_count: 21
+            label: flutter-vm (6/21)
+            scope: nightly-ci-flutter-vm-6-of-21
           - stage: flutter-vm
             shard_index: 6
-            shard_count: 17
-            label: flutter-vm (7/17)
-            scope: nightly-ci-flutter-vm-7-of-17
+            shard_count: 21
+            label: flutter-vm (7/21)
+            scope: nightly-ci-flutter-vm-7-of-21
           - stage: flutter-vm
             shard_index: 7
-            shard_count: 17
-            label: flutter-vm (8/17)
-            scope: nightly-ci-flutter-vm-8-of-17
+            shard_count: 21
+            label: flutter-vm (8/21)
+            scope: nightly-ci-flutter-vm-8-of-21
           - stage: flutter-vm
             shard_index: 8
-            shard_count: 17
-            label: flutter-vm (9/17)
-            scope: nightly-ci-flutter-vm-9-of-17
+            shard_count: 21
+            label: flutter-vm (9/21)
+            scope: nightly-ci-flutter-vm-9-of-21
           - stage: flutter-vm
             shard_index: 9
-            shard_count: 17
-            label: flutter-vm (10/17)
-            scope: nightly-ci-flutter-vm-10-of-17
+            shard_count: 21
+            label: flutter-vm (10/21)
+            scope: nightly-ci-flutter-vm-10-of-21
           - stage: flutter-vm
             shard_index: 10
-            shard_count: 17
-            label: flutter-vm (11/17)
-            scope: nightly-ci-flutter-vm-11-of-17
+            shard_count: 21
+            label: flutter-vm (11/21)
+            scope: nightly-ci-flutter-vm-11-of-21
           - stage: flutter-vm
             shard_index: 11
-            shard_count: 17
-            label: flutter-vm (12/17)
-            scope: nightly-ci-flutter-vm-12-of-17
+            shard_count: 21
+            label: flutter-vm (12/21)
+            scope: nightly-ci-flutter-vm-12-of-21
           - stage: flutter-vm
             shard_index: 12
-            shard_count: 17
-            label: flutter-vm (13/17)
-            scope: nightly-ci-flutter-vm-13-of-17
+            shard_count: 21
+            label: flutter-vm (13/21)
+            scope: nightly-ci-flutter-vm-13-of-21
           - stage: flutter-vm
             shard_index: 13
-            shard_count: 17
-            label: flutter-vm (14/17)
-            scope: nightly-ci-flutter-vm-14-of-17
+            shard_count: 21
+            label: flutter-vm (14/21)
+            scope: nightly-ci-flutter-vm-14-of-21
           - stage: flutter-vm
             shard_index: 14
-            shard_count: 17
-            label: flutter-vm (15/17)
-            scope: nightly-ci-flutter-vm-15-of-17
+            shard_count: 21
+            label: flutter-vm (15/21)
+            scope: nightly-ci-flutter-vm-15-of-21
           - stage: flutter-vm
             shard_index: 15
-            shard_count: 17
-            label: flutter-vm (16/17)
-            scope: nightly-ci-flutter-vm-16-of-17
+            shard_count: 21
+            label: flutter-vm (16/21)
+            scope: nightly-ci-flutter-vm-16-of-21
           - stage: flutter-vm
             shard_index: 16
-            shard_count: 17
-            label: flutter-vm (17/17)
-            scope: nightly-ci-flutter-vm-17-of-17
+            shard_count: 21
+            label: flutter-vm (17/21)
+            scope: nightly-ci-flutter-vm-17-of-21
+          - stage: flutter-vm
+            shard_index: 17
+            shard_count: 21
+            label: flutter-vm (18/21)
+            scope: nightly-ci-flutter-vm-18-of-21
+          - stage: flutter-vm
+            shard_index: 18
+            shard_count: 21
+            label: flutter-vm (19/21)
+            scope: nightly-ci-flutter-vm-19-of-21
+          - stage: flutter-vm
+            shard_index: 19
+            shard_count: 21
+            label: flutter-vm (20/21)
+            scope: nightly-ci-flutter-vm-20-of-21
+          - stage: flutter-vm
+            shard_index: 20
+            shard_count: 21
+            label: flutter-vm (21/21)
+            scope: nightly-ci-flutter-vm-21-of-21
           - stage: flutter-browser
             shard_index: 0
             shard_count: 3
@@ -301,19 +321,24 @@ jobs:
             scope: nightly-ci-vault
           - stage: worker
             shard_index: 0
-            shard_count: 3
-            label: worker (1/3)
-            scope: nightly-ci-worker-1-of-3
+            shard_count: 4
+            label: worker (1/4)
+            scope: nightly-ci-worker-1-of-4
           - stage: worker
             shard_index: 1
-            shard_count: 3
-            label: worker (2/3)
-            scope: nightly-ci-worker-2-of-3
+            shard_count: 4
+            label: worker (2/4)
+            scope: nightly-ci-worker-2-of-4
           - stage: worker
             shard_index: 2
-            shard_count: 3
-            label: worker (3/3)
-            scope: nightly-ci-worker-3-of-3
+            shard_count: 4
+            label: worker (3/4)
+            scope: nightly-ci-worker-3-of-4
+          - stage: worker
+            shard_index: 3
+            shard_count: 4
+            label: worker (4/4)
+            scope: nightly-ci-worker-4-of-4
           - stage: web
             shard_index: 0
             shard_count: 2
@@ -336,24 +361,34 @@ jobs:
             scope: nightly-ci-mcp-2-of-2
           - stage: relay
             shard_index: 0
-            shard_count: 2
-            label: relay (1/2)
-            scope: nightly-ci-relay-1-of-2
+            shard_count: 3
+            label: relay (1/3)
+            scope: nightly-ci-relay-1-of-3
           - stage: relay
             shard_index: 1
-            shard_count: 2
-            label: relay (2/2)
-            scope: nightly-ci-relay-2-of-2
+            shard_count: 3
+            label: relay (2/3)
+            scope: nightly-ci-relay-2-of-3
+          - stage: relay
+            shard_index: 2
+            shard_count: 3
+            label: relay (3/3)
+            scope: nightly-ci-relay-3-of-3
           - stage: packaging
             shard_index: 0
-            shard_count: 2
-            label: packaging (1/2)
-            scope: nightly-ci-packaging-1-of-2
+            shard_count: 3
+            label: packaging (1/3)
+            scope: nightly-ci-packaging-1-of-3
           - stage: packaging
             shard_index: 1
-            shard_count: 2
-            label: packaging (2/2)
-            scope: nightly-ci-packaging-2-of-2
+            shard_count: 3
+            label: packaging (2/3)
+            scope: nightly-ci-packaging-2-of-3
+          - stage: packaging
+            shard_index: 2
+            shard_count: 3
+            label: packaging (3/3)
+            scope: nightly-ci-packaging-3-of-3
           - stage: agent-lifecycle
             shard_index: 0
             shard_count: 1

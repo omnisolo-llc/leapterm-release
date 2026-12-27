@@ -149,20 +149,21 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
 
     // Approved shard configurations pass; unapproved or out-of-range shards fail closed.
     for (stage, idx, count) in [
-        ("flutter-vm", "0", "17"),
-        ("flutter-vm", "16", "17"),
+        ("flutter-vm", "0", "21"),
+        ("flutter-vm", "20", "21"),
         ("rust", "0", "4"),
         ("rust", "1", "4"),
         ("rust", "2", "4"),
         ("rust", "3", "4"),
-        ("relay", "0", "2"),
-        ("relay", "1", "2"),
-        ("worker", "0", "3"),
-        ("worker", "1", "3"),
-        ("worker", "2", "3"),
+        ("relay", "0", "3"),
+        ("relay", "2", "3"),
+        ("worker", "0", "4"),
+        ("worker", "1", "4"),
+        ("worker", "2", "4"),
+        ("worker", "3", "4"),
         ("web", "0", "2"),
-        ("packaging", "0", "2"),
-        ("packaging", "1", "2"),
+        ("packaging", "0", "3"),
+        ("packaging", "2", "3"),
         ("source", "0", "1"),
     ] {
         let mut sharded = valid_nightly_env("schedule");
@@ -180,16 +181,16 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
         ("rust", "4", "4"),
         ("rust", "0", "3"),
         ("rust", "0", "5"),
-        ("flutter-vm", "17", "17"),
+        ("flutter-vm", "21", "21"),
+        ("flutter-vm", "0", "17"),
         ("flutter-vm", "0", "12"),
-        ("flutter-vm", "0", "6"),
-        ("relay", "2", "2"),
-        ("relay", "0", "3"),
-        ("worker", "3", "3"),
-        ("worker", "0", "2"),
-        ("worker", "0", "4"),
-        ("packaging", "2", "2"),
-        ("packaging", "0", "3"),
+        ("relay", "3", "3"),
+        ("relay", "0", "2"),
+        ("worker", "4", "4"),
+        ("worker", "0", "3"),
+        ("worker", "0", "5"),
+        ("packaging", "3", "3"),
+        ("packaging", "0", "2"),
         ("web", "0", "0"),
     ] {
         let mut bad = valid_nightly_env("schedule");
@@ -441,11 +442,11 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 40 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    // Verify all 47 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
     let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
-    assert_eq!(strategy["max-parallel"].as_u64(), Some(40));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(48));
     let include = strategy["matrix"]["include"].as_sequence().unwrap();
-    assert_eq!(include.len(), 40);
+    assert_eq!(include.len(), 47);
     let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
         std::collections::BTreeMap::new();
     let mut scopes = BTreeSet::new();
@@ -478,13 +479,13 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
             "incomplete shard partition for {stage}"
         );
     }
-    assert_eq!(stage_shards["flutter-vm"].0, 17);
+    assert_eq!(stage_shards["flutter-vm"].0, 21);
     assert_eq!(stage_shards["flutter-browser"].0, 3);
     assert_eq!(stage_shards["rust"].0, 4);
-    assert_eq!(stage_shards["relay"].0, 2);
-    assert_eq!(stage_shards["worker"].0, 3);
+    assert_eq!(stage_shards["relay"].0, 3);
+    assert_eq!(stage_shards["worker"].0, 4);
     assert_eq!(stage_shards["web"].0, 2);
-    assert_eq!(stage_shards["packaging"].0, 2);
+    assert_eq!(stage_shards["packaging"].0, 3);
 
     let resolve_source_step = parsed["jobs"]["resolve_nightly"]["steps"]
         .as_sequence()

@@ -31,7 +31,7 @@ pub const CI_STAGES: [&str; 13] = [
     "agent-lifecycle",
 ];
 
-pub const MAX_CI_CELLS: usize = 40;
+pub const MAX_CI_CELLS: usize = 47;
 
 pub fn ci_cargo_build_jobs() -> String {
     std::thread::available_parallelism()
@@ -42,11 +42,12 @@ pub fn ci_cargo_build_jobs() -> String {
 
 pub fn approved_shard_count(stage: &str) -> u16 {
     match stage {
-        "flutter-vm" => 17,
+        "flutter-vm" => 21,
         "rust" => 4,
         "flutter-browser" => 3,
-        "worker" => 3,
-        "web" | "mcp" | "relay" | "packaging" => 2,
+        "worker" => 4,
+        "relay" | "packaging" => 3,
+        "web" | "mcp" => 2,
         _ => 1,
     }
 }
