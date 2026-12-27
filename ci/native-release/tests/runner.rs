@@ -893,3 +893,118 @@ fn private_task_dir_uses_deterministic_dir_and_falls_back_concurrently() {
     drop(reused);
     assert!(!expected.exists());
 }
+
+#[test]
+fn verified_nightly_run_and_split_desktop_checks_skip_duplicate_tool_tests() {
+    let fixture = Fixture::new();
+    let head = fixture.sha.clone();
+    let mut env = fixture.env.clone();
+    env.insert("RELEASE_TARGET".into(), "linux".into());
+    env.insert("RESOLVED_SOURCE_SHA".into(), head.clone());
+    env.insert("APPROVED_RELEASE_SOURCE_SHA".into(), head.clone());
+
+    let verified_req = leap_release_launcher::input::Request::parse(
+        &json!({
+            "build_only": false,
+            "run_test": true,
+            "source_sha": head,
+            "version": "1.2.3",
+            "build_number": "42",
+            "ios_action": "upload",
+            "verified_pre_release_ci": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.insert(
+        "RELEASE_REQUEST".into(),
+        serde_json::to_string(&verified_req).unwrap(),
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_leap-release-launcher"))
+        .arg("run")
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let phases: Vec<_> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("Native release phase: "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "private-checkout",
+            "source-check",
+            "native-toolchain",
+            "native-tool-build",
+            "private-task"
+        ],
+        "verified_pre_release_ci=true run should skip duplicate native-tool-tests"
+    );
+
+    // Split native/flutter desktop check jobs also skip duplicate native-tool-tests.
+    fs::write(
+        fixture.source.join("tools/release-cli/src/main.rs"),
+        "fn main() {}",
+    )
+    .unwrap();
+    git(&fixture.source, &["add", "tools/release-cli/src/main.rs"]);
+    git(&fixture.source, &["commit", "-qm", "verify-build fixture"]);
+    let split_head = git(&fixture.source, &["rev-parse", "HEAD"]);
+    let mut desktop_env = fixture.env.clone();
+    desktop_env.insert("RELEASE_TARGET".into(), "macos".into());
+    desktop_env.insert("RESOLVED_SOURCE_SHA".into(), split_head.clone());
+    desktop_env.insert("APPROVED_RELEASE_SOURCE_SHA".into(), split_head.clone());
+    desktop_env.insert("LEAP_DESKTOP_CHECK".into(), "flutter".into());
+    let unverified_req = leap_release_launcher::input::Request::parse(
+        &json!({
+            "build_only": true,
+            "run_test": true,
+            "source_sha": split_head,
+            "version": "1.2.3",
+            "build_number": "42",
+            "ios_action": "skip",
+            "verified_pre_release_ci": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    desktop_env.insert(
+        "RELEASE_REQUEST".into(),
+        serde_json::to_string(&unverified_req).unwrap(),
+    );
+    let out_split = Command::new(env!("CARGO_BIN_EXE_leap-release-launcher"))
+        .arg("verify-build")
+        .env_clear()
+        .envs(&desktop_env)
+        .output()
+        .unwrap();
+    assert!(
+        out_split.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_split.stderr)
+    );
+    let split_phases: Vec<_> = String::from_utf8_lossy(&out_split.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("Native release phase: "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        split_phases,
+        [
+            "private-checkout",
+            "source-check",
+            "native-toolchain",
+            "native-tool-build",
+            "private-task"
+        ],
+        "split flutter verify-build job should skip duplicate native-tool-tests"
+    );
+}

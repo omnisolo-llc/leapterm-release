@@ -1558,8 +1558,14 @@ fn build_native_stage(
             | "publish-candidates",
         ) => true,
         NativeStage::Release(request, "verify-build") => {
-            !request.run_test || request.verified_pre_release_ci
+            !request.run_test
+                || request.verified_pre_release_ci
+                || matches!(
+                    desktop_check(env, "verify-build", request)?,
+                    Some("native" | "flutter")
+                )
         }
+        NativeStage::Release(request, "run") => request.verified_pre_release_ci,
         _ => false,
     };
     // Compile the ephemeral `leap-release` orchestration tool quickly (without
