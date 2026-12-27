@@ -944,6 +944,20 @@ fn permissions_environments_and_all_task_inputs_keep_exact_step_scope() {
             _ => None,
         };
         assert_eq!(env["SIGNING_CONFIG"].as_str(), signing, "{name}");
+        let widget_profile = match name {
+            "ios_track" => Some(
+                "${{ !inputs.build_only && secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 || '' }}",
+            ),
+            "ios" | "apple_testflight" | "ios_delivery" | "apple_submission" => {
+                Some("${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE_BASE64 }}")
+            }
+            _ => None,
+        };
+        assert_eq!(
+            env["IOS_WIDGET_PROVISIONING_PROFILE_BASE64"].as_str(),
+            widget_profile,
+            "{name}"
+        );
         if TRACK_JOBS.iter().any(|(track, _)| *track == name)
             || [
                 "resolve",

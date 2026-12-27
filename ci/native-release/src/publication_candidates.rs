@@ -75,6 +75,7 @@ pub fn verification_environment(env: &Environment) -> Environment {
         "RESOLVED_BUILD_NUMBER",
         "BUILD_CONFIG",
         "SIGNING_CONFIG",
+        "IOS_WIDGET_PROVISIONING_PROFILE_BASE64",
         "APPLE_CONFIG",
         "STORAGE_CONFIG",
         "BUILD_CACHE_STORAGE_CONFIG",
@@ -449,6 +450,7 @@ pub fn verify_prepared(env: &Environment) -> Result<Plan> {
     }
     let mut safe = verification_environment(env);
     safe.remove("SIGNING_CONFIG");
+    safe.remove("IOS_WIDGET_PROVISIONING_PROFILE_BASE64");
     safe.remove("APPLE_CONFIG");
     safe.remove("STORAGE_CONFIG");
     safe.insert("RELEASE_REQUEST".into(), request.normalized()?);
