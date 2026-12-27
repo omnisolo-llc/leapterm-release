@@ -54,6 +54,8 @@ fn option1_publication_keeps_the_test_matrix_decoupled_and_requires_native_publi
             "resolve",
             "launcher_contracts",
             "linux_track",
+            "linux_native_checks",
+            "linux_flutter_checks",
             "windows_track",
             "windows_native_checks",
             "windows_flutter_checks",
@@ -111,6 +113,8 @@ fn option1_publication_keeps_the_test_matrix_decoupled_and_requires_native_publi
             "resolve",
             "launcher_contracts",
             "linux_track",
+            "linux_native_checks",
+            "linux_flutter_checks",
             "windows_track",
             "windows_native_checks",
             "windows_flutter_checks",
@@ -240,6 +244,8 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                     "resolve",
                     "launcher_contracts",
                     "linux_track",
+                    "linux_native_checks",
+                    "linux_flutter_checks",
                     "windows_track",
                     "windows_native_checks",
                     "windows_flutter_checks",
@@ -262,6 +268,8 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
                     "resolve",
                     "launcher_contracts",
                     "linux_track",
+                    "linux_native_checks",
+                    "linux_flutter_checks",
                     "windows_track",
                     "windows_native_checks",
                     "windows_flutter_checks",
@@ -285,7 +293,9 @@ fn route_selection_assigns_one_version_draft_owner_and_retains_legacy_acceptance
             assert!(condition.contains("!cancelled()"));
         } else if matches!(
             name,
-            "windows_native_checks"
+            "linux_native_checks"
+                | "linux_flutter_checks"
+                | "windows_native_checks"
                 | "windows_flutter_checks"
                 | "macos_native_checks"
                 | "macos_flutter_checks"
@@ -360,7 +370,9 @@ fn every_public_workflow_uses_native_launch_and_contracts_without_legacy_runtime
         } else if TRACK_JOBS.iter().any(|(track, _)| *track == name)
             || matches!(
                 name,
-                "windows_native_checks"
+                "linux_native_checks"
+                    | "linux_flutter_checks"
+                    | "windows_native_checks"
                     | "windows_flutter_checks"
                     | "macos_native_checks"
                     | "macos_flutter_checks"
@@ -439,6 +451,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
         ("windows_sdk", vec!["resolve"]),
         ("integration", vec!["resolve", "windows_sdk"]),
         ("linux_track", vec!["resolve"]),
+        ("linux_native_checks", vec!["resolve"]),
+        ("linux_flutter_checks", vec!["resolve"]),
         ("windows_track", vec!["resolve", "windows_sdk"]),
         ("windows_native_checks", vec!["resolve", "windows_sdk"]),
         ("windows_flutter_checks", vec!["resolve", "windows_sdk"]),
@@ -543,6 +557,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 "resolve",
                 "launcher_contracts",
                 "linux_track",
+                "linux_native_checks",
+                "linux_flutter_checks",
                 "windows_track",
                 "windows_native_checks",
                 "windows_flutter_checks",
@@ -563,6 +579,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
                 "resolve",
                 "launcher_contracts",
                 "linux_track",
+                "linux_native_checks",
+                "linux_flutter_checks",
                 "windows_track",
                 "windows_native_checks",
                 "windows_flutter_checks",
@@ -599,7 +617,9 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
         );
         if matches!(
             name,
-            "windows_native_checks"
+            "linux_native_checks"
+                | "linux_flutter_checks"
+                | "windows_native_checks"
                 | "windows_flutter_checks"
                 | "macos_native_checks"
                 | "macos_flutter_checks"
@@ -627,6 +647,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
     let signing_if = jobs["option1_signatures"]["if"].as_str().unwrap();
     assert!(signing_if.contains("!failure()"));
     assert!(signing_if.contains("!cancelled()"));
+    assert!(signing_if.contains("needs.linux_native_checks.result == 'success'"));
+    assert!(signing_if.contains("needs.linux_flutter_checks.result == 'success'"));
     assert!(signing_if.contains("needs.windows_track.result == 'success'"));
     assert!(signing_if.contains("needs.windows_native_checks.result == 'success'"));
     assert!(signing_if.contains("needs.windows_flutter_checks.result == 'success'"));
@@ -640,6 +662,8 @@ fn complete_same_run_release_graph_keeps_all_evidence_and_approval_edges() {
     let publish = jobs["publish"]["if"].as_str().unwrap();
     assert!(publish.contains("needs.resolve.result == 'success'"));
     assert!(publish.contains("needs.option1_signatures.result == 'success'"));
+    assert!(publish.contains("needs.linux_native_checks.result == 'success'"));
+    assert!(publish.contains("needs.linux_flutter_checks.result == 'success'"));
     assert!(publish.contains("needs.windows_native_checks.result == 'success'"));
     assert!(publish.contains("needs.windows_flutter_checks.result == 'success'"));
     assert!(publish.contains("needs.macos_native_checks.result == 'success'"));
@@ -1882,7 +1906,7 @@ fn zero_cache_wrappers_cached_binaries_or_run_expression_interpolation_exist() {
 #[test]
 fn desktop_verification_runs_three_required_jobs_without_signing_or_preview_secrets() {
     let release = workflow("release");
-    for os in ["windows", "macos", "ios"] {
+    for os in ["linux", "windows", "macos", "ios"] {
         let track = &release["jobs"][format!("{os}_track")];
         let native_checks = &release["jobs"][format!("{os}_native_checks")];
         let flutter_checks = &release["jobs"][format!("{os}_flutter_checks")];

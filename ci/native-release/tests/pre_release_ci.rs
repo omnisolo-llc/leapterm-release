@@ -522,7 +522,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     let flutter_if = flutter_cache["if"].as_str().unwrap();
     assert!(flutter_if.contains("matrix.stage != 'security'"));
     assert!(flutter_if.contains("matrix.stage != 'packaging'"));
-    assert!(flutter_if.contains("!(matrix.stage == 'rust' && matrix.shard_index >= 2)"));
+    assert!(flutter_if.contains("!(matrix.stage == 'rust' && matrix.shard_index != 1)"));
     assert!(flutter_if.contains("!(matrix.stage == 'worker' && matrix.shard_index >= 1)"));
 
     let pw_cache = gate_steps
@@ -537,7 +537,7 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     let pw_if = pw_cache["if"].as_str().unwrap();
     assert!(pw_if.contains("matrix.stage == 'web'"));
     assert!(pw_if.contains("matrix.stage == 'flutter-browser'"));
-    assert!(pw_if.contains("(matrix.stage == 'rust' && matrix.shard_index < 2)"));
+    assert!(pw_if.contains("(matrix.stage == 'rust' && matrix.shard_index == 1)"));
     assert!(!pw_if.contains("matrix.stage == 'worker'"));
 
     let ci_step = gate_steps

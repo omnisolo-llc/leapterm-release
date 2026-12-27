@@ -249,12 +249,46 @@ fn desktop_check<'a>(
                 && !request.preview_windows_self_sign
                 && matches!(
                     required(env, "RELEASE_TARGET")?,
-                    "windows" | "macos" | "ios"
+                    "linux" | "windows" | "macos" | "ios"
                 ) =>
         {
             Ok(Some(check))
         }
         _ => Err("Invalid desktop verification job"),
+    }
+}
+
+fn should_skip_native_tool_tests(stage: &NativeStage<'_>, env: &Environment) -> Result<bool> {
+    match stage {
+        NativeStage::Ci(_)
+        | NativeStage::RetainedArtifacts(_, _)
+        | NativeStage::WindowsSdk(_, _) => Ok(true),
+        NativeStage::Release(
+            _,
+            "agent-run"
+            | "sign-public-candidates"
+            | "prepare-publication"
+            | "prepare-private-final-archive"
+            | "verify-private-final-archive"
+            | "publish-candidates",
+        ) => Ok(true),
+        NativeStage::Release(request, "verify-build") => {
+            let target = required(env, "RELEASE_TARGET")?;
+            let duplicate_host_os_track = match target {
+                "android" | "web" => matches!(request.verify_target.as_str(), "all" | "fast"),
+                "ios" => matches!(request.verify_target.as_str(), "all" | "slow"),
+                _ => false,
+            };
+            Ok(!request.run_test
+                || request.verified_pre_release_ci
+                || duplicate_host_os_track
+                || matches!(
+                    desktop_check(env, "verify-build", request)?,
+                    Some("native" | "flutter")
+                ))
+        }
+        NativeStage::Release(request, "run") => Ok(request.verified_pre_release_ci),
+        _ => Ok(false),
     }
 }
 
@@ -271,7 +305,7 @@ fn desktop_jobs_require_verify_build_with_tests_and_no_preview() {
     .unwrap();
     for build_only in [true, false] {
         request.build_only = build_only;
-        for target in ["windows", "macos", "ios"] {
+        for target in ["linux", "windows", "macos", "ios"] {
             env.insert("RELEASE_TARGET".into(), target.into());
             for job in ["package", "native", "flutter"] {
                 env.insert("LEAP_DESKTOP_CHECK".into(), job.into());
@@ -294,6 +328,73 @@ fn desktop_jobs_require_verify_build_with_tests_and_no_preview() {
     assert!(desktop_check(&env, "verify-build", &request).is_err());
     env.insert("LEAP_DESKTOP_CHECK".into(), "full".into());
     assert_eq!(desktop_check(&env, "verify-build", &request).unwrap(), None);
+}
+
+#[test]
+fn skip_native_tool_tests_avoids_duplicate_host_os_runs() {
+    let request = Request::parse(
+        &serde_json::json!({
+            "source_sha": "a".repeat(40), "build_number": "42",
+            "build_only": false, "run_test": true,
+            "ios_action": "upload",
+            "verify_target": "all",
+            "verified_pre_release_ci": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (target, expected_skip) in [
+        ("linux", false),
+        ("macos", false),
+        ("windows", false),
+        ("android", true),
+        ("web", true),
+        ("ios", true),
+    ] {
+        let env = Environment::from([("RELEASE_TARGET".into(), target.into())]);
+        assert_eq!(
+            should_skip_native_tool_tests(&NativeStage::Release(&request, "verify-build"), &env)
+                .unwrap(),
+            expected_skip,
+            "verify_target=all target={target}"
+        );
+    }
+    let ios_only = Request::parse(
+        &serde_json::json!({
+            "source_sha": "a".repeat(40), "build_number": "42",
+            "build_only": true, "run_test": true,
+            "ios_action": "skip",
+            "verify_target": "ios",
+            "verified_pre_release_ci": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        !should_skip_native_tool_tests(
+            &NativeStage::Release(&ios_only, "verify-build"),
+            &Environment::from([("RELEASE_TARGET".into(), "ios".into())]),
+        )
+        .unwrap()
+    );
+    let android_only = Request::parse(
+        &serde_json::json!({
+            "source_sha": "a".repeat(40), "build_number": "42",
+            "build_only": true, "run_test": true,
+            "ios_action": "skip",
+            "verify_target": "android",
+            "verified_pre_release_ci": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        !should_skip_native_tool_tests(
+            &NativeStage::Release(&android_only, "verify-build"),
+            &Environment::from([("RELEASE_TARGET".into(), "android".into())]),
+        )
+        .unwrap()
+    );
 }
 
 pub fn validate_configuration(env: &Environment, command: &str) -> Result<Request> {
@@ -1545,30 +1646,7 @@ fn build_native_stage(
     if !manifest.is_file() || !src.join("tools/release-cli/Cargo.lock").is_file() {
         return Err("Pinned source does not contain native release tooling");
     }
-    let skip_tool_tests = match &stage {
-        NativeStage::Ci(_)
-        | NativeStage::RetainedArtifacts(_, _)
-        | NativeStage::WindowsSdk(_, _) => true,
-        NativeStage::Release(
-            _,
-            "agent-run"
-            | "sign-public-candidates"
-            | "prepare-publication"
-            | "prepare-private-final-archive"
-            | "verify-private-final-archive"
-            | "publish-candidates",
-        ) => true,
-        NativeStage::Release(request, "verify-build") => {
-            !request.run_test
-                || request.verified_pre_release_ci
-                || matches!(
-                    desktop_check(env, "verify-build", request)?,
-                    Some("native" | "flutter")
-                )
-        }
-        NativeStage::Release(request, "run") => request.verified_pre_release_ci,
-        _ => false,
-    };
+    let skip_tool_tests = should_skip_native_tool_tests(&stage, env)?;
     // Compile the ephemeral `leap-release` orchestration tool quickly (without
     // forwarding CARGO_PROFILE_RELEASE_* into product builds).
     build.insert("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), "0".into());

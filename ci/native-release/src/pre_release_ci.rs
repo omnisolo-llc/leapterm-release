@@ -719,12 +719,15 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
             &request,
             &mut bootstrap,
         );
-        if ci_outcome.is_err() {
-            println!("Native pre-release CI phase: private-cache-save (skipped: stage failed)");
-        } else if let Some((ci_cache, cache_env)) = cache_session
+        if let Some((ci_cache, cache_env)) = cache_session
             && fs::symlink_metadata(&ci_cache)
                 .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
         {
+            if ci_outcome.is_err() {
+                println!(
+                    "Native pre-release CI phase: private-cache-save (best-effort after stage failure)"
+                );
+            }
             let save_args = vec![
                 "helper".into(),
                 "artifacts".into(),
