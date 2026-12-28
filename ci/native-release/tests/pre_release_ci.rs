@@ -149,12 +149,12 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
 
     // Approved shard configurations pass; unapproved or out-of-range shards fail closed.
     for (stage, idx, count) in [
-        ("flutter-vm", "0", "21"),
-        ("flutter-vm", "20", "21"),
-        ("rust", "0", "4"),
-        ("rust", "1", "4"),
-        ("rust", "2", "4"),
-        ("rust", "3", "4"),
+        ("flutter-vm", "0", "29"),
+        ("flutter-vm", "28", "29"),
+        ("flutter-browser", "0", "4"),
+        ("flutter-browser", "3", "4"),
+        ("rust", "0", "7"),
+        ("rust", "6", "7"),
         ("relay", "0", "3"),
         ("relay", "2", "3"),
         ("worker", "0", "4"),
@@ -178,12 +178,14 @@ fn build_stage_request_requires_valid_stage_sha_and_catalog() {
     }
     for (stage, idx, count) in [
         ("source", "0", "2"),
-        ("rust", "4", "4"),
-        ("rust", "0", "3"),
+        ("rust", "7", "7"),
+        ("rust", "0", "4"),
         ("rust", "0", "5"),
-        ("flutter-vm", "21", "21"),
+        ("flutter-vm", "29", "29"),
+        ("flutter-vm", "0", "21"),
         ("flutter-vm", "0", "17"),
-        ("flutter-vm", "0", "12"),
+        ("flutter-browser", "4", "4"),
+        ("flutter-browser", "0", "3"),
         ("relay", "3", "3"),
         ("relay", "0", "2"),
         ("worker", "4", "4"),
@@ -253,6 +255,7 @@ fn pre_release_ci_strips_storage_secrets_from_child_and_scopes_cache_env() {
             temp.path().join("rustup").to_string_lossy().into_owned(),
         ),
     ]);
+    env.insert("LEAP_E2E_AGENT_PREDECESSOR_COMMIT".into(), "b".repeat(40));
     let cache_env = leap_release_launcher::pre_release_ci::trusted_ci_cache_environment(
         &env,
         &build_env,
@@ -268,6 +271,12 @@ fn pre_release_ci_strips_storage_secrets_from_child_and_scopes_cache_env() {
             .get("BUILD_CACHE_STORAGE_CONFIG")
             .map(String::as_str),
         Some(r#"{"bucket":"cache-bkt"}"#)
+    );
+    assert_eq!(
+        cache_env
+            .get("LEAP_E2E_AGENT_PREDECESSOR_COMMIT")
+            .map(String::as_str),
+        Some("b".repeat(40).as_str())
     );
     assert!(!cache_env.contains_key("SOURCE_DEPLOY_KEY"));
     assert!(!cache_env.contains_key("SOURCE_KNOWN_HOSTS"));
@@ -442,11 +451,11 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
     assert!(parsed["env"].is_null());
     assert!(!raw.contains("continue-on-error"));
 
-    // Verify all 47 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
+    // Verify all 59 sharded cells covering all 13 CI_STAGES are wired into source_ci_gate matrix.
     let strategy = &parsed["jobs"]["source_ci_gate"]["strategy"];
-    assert_eq!(strategy["max-parallel"].as_u64(), Some(48));
+    assert_eq!(strategy["max-parallel"].as_u64(), Some(60));
     let include = strategy["matrix"]["include"].as_sequence().unwrap();
-    assert_eq!(include.len(), 47);
+    assert_eq!(include.len(), 59);
     let mut stage_shards: std::collections::BTreeMap<&str, (u16, BTreeSet<u16>)> =
         std::collections::BTreeMap::new();
     let mut scopes = BTreeSet::new();
@@ -479,9 +488,9 @@ fn nightly_workflow_obeys_runner_policy_covers_all_13_stages_and_is_fail_closed(
             "incomplete shard partition for {stage}"
         );
     }
-    assert_eq!(stage_shards["flutter-vm"].0, 21);
-    assert_eq!(stage_shards["flutter-browser"].0, 3);
-    assert_eq!(stage_shards["rust"].0, 4);
+    assert_eq!(stage_shards["flutter-vm"].0, 29);
+    assert_eq!(stage_shards["flutter-browser"].0, 4);
+    assert_eq!(stage_shards["rust"].0, 7);
     assert_eq!(stage_shards["relay"].0, 3);
     assert_eq!(stage_shards["worker"].0, 4);
     assert_eq!(stage_shards["web"].0, 2);

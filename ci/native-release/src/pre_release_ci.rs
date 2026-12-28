@@ -294,6 +294,16 @@ pub fn trusted_ci_cache_environment(
     if let Some(value) = build_cache {
         cache_env.insert("BUILD_CACHE_STORAGE_CONFIG".into(), value.to_owned());
     }
+    if let Some(predecessor) = env
+        .get("LEAP_E2E_AGENT_PREDECESSOR_COMMIT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        cache_env.insert(
+            "LEAP_E2E_AGENT_PREDECESSOR_COMMIT".into(),
+            predecessor.to_owned(),
+        );
+    }
     Some(cache_env)
 }
 
