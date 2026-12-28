@@ -892,6 +892,16 @@ fn private_task_dir_uses_deterministic_dir_and_falls_back_concurrently() {
     assert_eq!(reused.path(), expected);
     drop(reused);
     assert!(!expected.exists());
+
+    // Simulate an interrupted prior run leaving a stale directory + unlocked marker file.
+    fs::create_dir_all(expected.join("stale-source")).unwrap();
+    fs::write(expected.join("stale-source/marker"), b"leftover").unwrap();
+    fs::write(runner.path().join("native-private-task.lock"), b"").unwrap();
+    let reclaimed = leap_release_launcher::launch::PrivateTaskDir::create(runner.path()).unwrap();
+    assert_eq!(reclaimed.path(), expected);
+    assert!(!expected.join("stale-source").exists());
+    drop(reclaimed);
+    assert!(!expected.exists());
 }
 
 #[test]

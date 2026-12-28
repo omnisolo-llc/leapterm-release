@@ -655,16 +655,53 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 
 #[doc(hidden)]
 pub enum PrivateTaskDir {
-    Deterministic(PathBuf),
+    Deterministic {
+        path: PathBuf,
+        lock_path: PathBuf,
+        _lock: Option<fs::File>,
+    },
     Temporary(tempfile::TempDir),
+}
+
+fn open_private_task_lock(lock_path: &Path) -> std::result::Result<fs::File, ()> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && (!meta.is_file() || crate::guards::reparse(&meta))
+    {
+        return Err(());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(lock_path).map_err(|_| ())?;
+    if file.try_lock().is_err() {
+        return Err(());
+    }
+    Ok(file)
 }
 
 impl PrivateTaskDir {
     #[doc(hidden)]
     pub fn create(runner: &Path) -> Result<Self> {
         let candidate = runner.join("native-private-task");
-        if directory(&candidate).is_ok() {
-            return Ok(Self::Deterministic(candidate));
+        let lock_path = runner.join("native-private-task.lock");
+        if let Ok(lock) = open_private_task_lock(&lock_path) {
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if !meta.is_dir() || crate::guards::reparse(&meta) {
+                    return Err("Pre-existing private task directory is unsafe");
+                }
+                let _ = fs::remove_dir_all(&candidate);
+            }
+            if directory(&candidate).is_ok() {
+                return Ok(Self::Deterministic {
+                    path: candidate,
+                    lock_path,
+                    _lock: Some(lock),
+                });
+            }
         }
         let temp = tempfile::Builder::new()
             .prefix("native-private-task-")
@@ -682,7 +719,7 @@ impl PrivateTaskDir {
     #[doc(hidden)]
     pub fn path(&self) -> &Path {
         match self {
-            Self::Deterministic(path) => path.as_path(),
+            Self::Deterministic { path, .. } => path.as_path(),
             Self::Temporary(temp) => temp.path(),
         }
     }
@@ -690,8 +727,15 @@ impl PrivateTaskDir {
 
 impl Drop for PrivateTaskDir {
     fn drop(&mut self) {
-        if let Self::Deterministic(path) = self {
+        if let Self::Deterministic {
+            path,
+            lock_path,
+            _lock,
+        } = self
+        {
             let _ = fs::remove_dir_all(path);
+            let _ = fs::remove_file(lock_path);
+            let _ = _lock.take();
         }
     }
 }
