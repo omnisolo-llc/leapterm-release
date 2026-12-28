@@ -591,14 +591,13 @@ pub const EXPECTED_FRAMEWORK_NAME_SHA256: &str =
 pub const EXPECTED_FRAMEWORK_PATH_SHA256: &str =
     "c4940ca94dc35c459f96f95e2d481f0e8bb424ed84e14b87677f8557599e7cb4";
 pub const EXPECTED_WEBSITE_SUBMODULE_SHA256: &str =
-    "b3bac6bc631f05eb443f4d06dfd45b7fd9ebf8bb7e49ce324caef86020756636";
-pub const TEST_WEBSITE_SUBMODULE: &str = "private-website";
+    "747a8f398395dde8e524d9f983784bd8441c5cfe4307b5a079be5412ee65c314";
 pub const TEST_FRAMEWORK_URL: &str = "https://github.com/example-org/private-framework.git";
 pub const TEST_FRAMEWORK_PATH: &str = "framework/private-submodule";
 fn is_approved_website_submodule_name(name: &str) -> bool {
     use sha2::Digest;
     let digest = format!("{:x}", sha2::Sha256::digest(name.trim().as_bytes()));
-    name == TEST_WEBSITE_SUBMODULE || digest == EXPECTED_WEBSITE_SUBMODULE_SHA256
+    digest == EXPECTED_WEBSITE_SUBMODULE_SHA256
 }
 fn normalize_git_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
