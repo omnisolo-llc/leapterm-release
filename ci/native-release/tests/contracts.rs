@@ -254,21 +254,27 @@ fn no_build_process_can_inherit_credentials_or_tool_injection() {
     }
 }
 
+const SITE_URL: &str = "https://github.com/example-org/website.git";
+
+// Exercise the same path check as release checkouts using the default Git module name.
+fn site_module_name() -> &'static str {
+    Path::new(SITE_URL).file_stem().unwrap().to_str().unwrap()
+}
+
 fn submodule_repo() -> (tempfile::TempDir, String, String) {
+    submodule_repo_with_site(site_module_name())
+}
+
+fn submodule_repo_with_site(website_sub: &str) -> (tempfile::TempDir, String, String) {
     let (root, _) = repo();
     let (seed, child_sha) = repo();
-    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
     for (module_name, path, url) in [
         (
             "leapterm-release",
             "leapterm-release",
             leap_release_launcher::source::PUBLIC_URL,
         ),
-        (
-            website_sub,
-            website_sub,
-            "https://github.com/example-org/private-website.git",
-        ),
+        (website_sub, website_sub, SITE_URL),
         (
             "framework",
             "framework",
@@ -317,10 +323,7 @@ fn submodule_repo() -> (tempfile::TempDir, String, String) {
             "leapterm-release",
             leap_release_launcher::source::PUBLIC_URL,
         ),
-        (
-            website_sub,
-            "https://github.com/example-org/private-website.git",
-        ),
+        (website_sub, SITE_URL),
         (
             "framework",
             leap_release_launcher::source::TEST_FRAMEWORK_URL,
@@ -334,6 +337,17 @@ fn submodule_repo() -> (tempfile::TempDir, String, String) {
     }
     (root, sha, child_sha)
 }
+
+#[test]
+fn a_fixture_alias_cannot_authorize_another_destination() {
+    let (root, sha, _) = submodule_repo_with_site("private-website");
+    let env = leap_release_launcher::clean_environment(&std::env::vars().collect());
+    assert_eq!(
+        leap_release_launcher::source::verify(root.path(), &sha, &env, true, 0),
+        Err("Unapproved submodule destination")
+    );
+}
+
 #[test]
 fn real_cached_submodules_materialize_at_exact_commits_without_network() {
     let (root, sha, builder) = submodule_repo();
@@ -347,7 +361,7 @@ fn real_cached_submodules_materialize_at_exact_commits_without_network() {
     )
     .unwrap();
     verify_source(root.path(), &sha).unwrap();
-    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+    let website_sub = site_module_name();
     for name in ["leapterm-release", website_sub, "framework"] {
         assert_eq!(
             git(&root.path().join(name), &["rev-parse", "HEAD"]),
@@ -380,7 +394,7 @@ fn dangling_gitlink_symlink_cannot_be_treated_as_uninitialized() {
     #[cfg(unix)]
     {
         let (root, sha, _) = submodule_repo();
-        let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+        let website_sub = site_module_name();
         let link = root.path().join(website_sub);
         fs::remove_dir(&link).unwrap();
         std::os::unix::fs::symlink("/nonexistent-untrusted-location", link).unwrap();
@@ -391,7 +405,7 @@ fn dangling_gitlink_symlink_cannot_be_treated_as_uninitialized() {
 #[test]
 fn cached_uninitialized_submodule_config_is_checked_before_fetch() {
     let (root, sha, builder) = submodule_repo();
-    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+    let website_sub = site_module_name();
     let cache_config = format!(".git/modules/{website_sub}/config");
     git(
         root.path(),
@@ -439,10 +453,7 @@ fn hidden_index_flags_empty_hardlinks_replacement_refs_and_dangerous_config_are_
     )
     .unwrap();
     assert!(verify_source(root.path(), &sha).is_err());
-    let website_update_key = format!(
-        "submodule.{}.update",
-        leap_release_launcher::source::TEST_WEBSITE_SUBMODULE
-    );
+    let website_update_key = format!("submodule.{}.update", site_module_name());
     for key in [
         "core.fsmonitor",
         "core.hooksPath",
@@ -475,7 +486,7 @@ fn hidden_index_flags_empty_hardlinks_replacement_refs_and_dangerous_config_are_
 #[test]
 fn cached_submodule_remote_cannot_redirect_a_pinned_fetch() {
     let (root, sha, builder) = submodule_repo();
-    let website_sub = leap_release_launcher::source::TEST_WEBSITE_SUBMODULE;
+    let website_sub = site_module_name();
     let cache_config = format!(".git/modules/{website_sub}/config");
     git(
         root.path(),
