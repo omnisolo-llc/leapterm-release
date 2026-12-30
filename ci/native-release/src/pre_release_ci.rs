@@ -304,6 +304,28 @@ pub fn trusted_ci_cache_environment(
             predecessor.to_owned(),
         );
     }
+    if let Some(timing_sha) = env
+        .get("LEAP_CI_TIMING_PROFILE_SHA256")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        && source_api::hash(timing_sha)
+    {
+        cache_env.insert(
+            "LEAP_CI_TIMING_PROFILE_SHA256".into(),
+            timing_sha.to_owned(),
+        );
+    }
+    if let Some(source_sha) = env
+        .get("RESOLVED_SOURCE_SHA")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        && valid_sha(source_sha)
+    {
+        cache_env.insert(
+            "LEAP_CI_PREBUILT_BINS_SOURCE_SHA".into(),
+            source_sha.to_owned(),
+        );
+    }
     Some(cache_env)
 }
 
@@ -505,6 +527,64 @@ pub fn resolve_nightly_source(env: &Environment) -> Result<()> {
             .ok_or("Invalid source-CI catalog digest")?
             .to_owned();
         let fingerprint = gate_fingerprint(&source_sha, &builder_sha, &catalog_sha256)?;
+        let timing_profile_sha256 = if let Some(ci_cache_env) =
+            trusted_ci_cache_environment(env, &build_env, &src)
+        {
+            let timing_dir = root.join("timing-plan");
+            launch::directory(&timing_dir)?;
+            println!("Native pre-release CI phase: timing-plan");
+            match process::run(
+                &binary,
+                &[
+                    "helper".into(),
+                    "artifacts".into(),
+                    "pre-release-timing-plan".into(),
+                    "--dir".into(),
+                    timing_dir.to_string_lossy().into_owned(),
+                ],
+                &root,
+                &ci_cache_env,
+                Duration::from_secs(120),
+                None,
+            ) {
+                Ok(out) => match crate::json::parse(&out) {
+                    Ok(plan) => {
+                        let sha = plan["timing_profile_sha256"]
+                            .as_str()
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if sha.is_empty() {
+                            println!("Native pre-release CI phase: timing-plan (cold fallback)");
+                            String::new()
+                        } else if source_api::hash(sha) {
+                            let entries = plan["entries"].as_u64().unwrap_or(0);
+                            let snapshots = plan["snapshots"].as_u64().unwrap_or(0);
+                            println!(
+                                "Native pre-release CI phase: timing-plan (entries={entries} snapshots={snapshots})"
+                            );
+                            sha.to_owned()
+                        } else {
+                            println!(
+                                "Native pre-release CI phase: timing-plan (ignored malformed digest)"
+                            );
+                            String::new()
+                        }
+                    }
+                    Err(_) => {
+                        println!(
+                            "Native pre-release CI phase: timing-plan (skipped: malformed plan)"
+                        );
+                        String::new()
+                    }
+                },
+                Err(err) => {
+                    println!("Native pre-release CI phase: timing-plan (skipped: {err})");
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        };
         launch::write_outputs(
             env,
             &[
@@ -512,6 +592,7 @@ pub fn resolve_nightly_source(env: &Environment) -> Result<()> {
                 ("predecessor_sha", &predecessor_sha),
                 ("catalog_sha256", &catalog_sha256),
                 ("gate_fingerprint", &fingerprint),
+                ("timing_profile_sha256", &timing_profile_sha256),
             ],
         )?;
         println!("Resolved nightly pre-release CI inputs (gate fingerprint: {fingerprint}).");
@@ -651,6 +732,19 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
         }
         let mut parent = strip_checkout_credentials(env);
         parent.insert("SOURCE_CI_CATALOG_SHA256".into(), catalog_sha256.clone());
+        if let Some(timing_sha) = env
+            .get("LEAP_CI_TIMING_PROFILE_SHA256")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if !source_api::hash(timing_sha) {
+                return Err("Invalid pre-release CI timing profile digest");
+            }
+            parent.insert(
+                "LEAP_CI_TIMING_PROFILE_SHA256".into(),
+                timing_sha.to_owned(),
+            );
+        }
         if request.stage == "agent-lifecycle" {
             let predecessor = required(env, "LEAP_E2E_AGENT_PREDECESSOR_COMMIT")?;
             if !valid_sha(predecessor) || predecessor == request.identity.source_sha {
@@ -796,6 +890,192 @@ pub fn run_pre_release_ci(env: &Environment) -> Result<()> {
         launch::seal(&root, env);
     }
     result
+}
+
+/// Prebuild shared Linux debug CI binaries (`libclient_ffi.so`/`.d` + 14 workspace
+/// binaries/examples) ONCE per `source_sha` inside `$RUNNER_TEMP/n-ci/{source,release-work}`
+/// and publish them into private build-cache storage so ~40 parallel `source_ci_gate`
+/// shards can verify and reuse them without redundant compilation.
+///
+/// Best-effort after origin/policy/input checks: any transient prebuild issue logs
+/// an opaque warning and returns `Ok(())` because every `source_ci_gate` shard retains
+/// full local compilation fallback.
+pub fn prebuild_nightly_ci_bins(env: &Environment) -> Result<()> {
+    require_nightly_origin(env)?;
+    audit_nightly_workflow()?;
+    let source_sha = required(env, "RESOLVED_SOURCE_SHA")?
+        .trim()
+        .to_ascii_lowercase();
+    if !valid_sha(&source_sha) {
+        return Err("Invalid resolved source SHA for CI prebuild");
+    }
+    let builder_sha = required(env, "GITHUB_SHA")?.to_owned();
+    let (_scratch, root, src) = create_deterministic_ci_scratch(env, "n-ci")?;
+    let mut bootstrap = launch::private_file(&root.join("bootstrap.log"), b"")?;
+    launch::private_file(&root.join("task.log"), b"")?;
+
+    let prebuild_result: Result<()> = (|| {
+        println!("Native pre-release CI phase: prebuild-checkout");
+        let (acquired, _) =
+            acquire_private_main_source(env, &root, &src, &source_sha, &builder_sha, false, false)?;
+        if acquired != source_sha {
+            return Err("Pre-release CI prebuild SHA mismatch");
+        }
+        let parent = strip_checkout_credentials(env);
+        let target_cache_env = native_target_cache_env(env);
+        let (binary, build_env) = launch::build_release_cli(
+            &src,
+            &root,
+            &parent,
+            &target_cache_env,
+            &source_sha,
+            true,
+            &mut bootstrap,
+        )?;
+        let Some(cache_env) = trusted_ci_cache_environment(env, &build_env, &src) else {
+            println!("Native pre-release CI phase: prebuilt-bins (skipped: no cache config)");
+            return Ok(());
+        };
+        let check_out = process::run(
+            &binary,
+            &[
+                "helper".into(),
+                "artifacts".into(),
+                "pre-release-prebuilt-bins-check".into(),
+                "--source-sha".into(),
+                source_sha.clone(),
+            ],
+            &root,
+            &cache_env,
+            Duration::from_secs(120),
+            None,
+        )?;
+        if let Ok(parsed) = crate::json::parse(&check_out)
+            && parsed["cached"].as_bool() == Some(true)
+        {
+            println!("Native pre-release CI phase: prebuilt-bins (cache hit)");
+            return Ok(());
+        }
+
+        let ci_cache = root.join("ci-cache");
+        launch::directory(&ci_cache)?;
+        match process::run(
+            &binary,
+            &[
+                "helper".into(),
+                "artifacts".into(),
+                "pre-release-prebuilt-bins-restore-deps".into(),
+                "--dir".into(),
+                ci_cache.to_string_lossy().into_owned(),
+            ],
+            &root,
+            &cache_env,
+            Duration::from_secs(600),
+            None,
+        ) {
+            Ok(out) => {
+                if let Some((restored, missed)) = summarize_cache_counts(&out, "restored", "missed")
+                {
+                    println!(
+                        "Native pre-release CI phase: prebuild-deps-restore (restored={restored} missed={missed})"
+                    );
+                }
+            }
+            Err(err) => {
+                println!("Native pre-release CI phase: prebuild-deps-restore (skipped: {err})");
+            }
+        }
+
+        // Match `run_pre_release_ci`'s exact `$RUNNER_TEMP/n-ci/release-work` path so
+        // `libclient_ffi.d` dependency paths match verbatim across every shard.
+        let work = root.join("release-work");
+        launch::directory(&work)?;
+        let mut helper_env = clean_environment(&parent);
+        for key in ["HOME", "CARGO_HOME", "RUSTUP_HOME"] {
+            if let Some(value) = build_env.get(key) {
+                helper_env.insert(key.into(), value.clone());
+            }
+        }
+        helper_env.insert(
+            "LEAP_RELEASE_SOURCE_ROOT".into(),
+            src.to_string_lossy().into_owned(),
+        );
+        helper_env.insert(
+            "LEAP_TRUSTED_CI_CACHE_DIR".into(),
+            ci_cache.to_string_lossy().into_owned(),
+        );
+        println!("Native pre-release CI phase: prebuild-compile");
+        process::run(
+            &binary,
+            &[
+                "helper".into(),
+                "prebuild-ci-bins".into(),
+                "--source-sha".into(),
+                source_sha.clone(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+            ],
+            &root,
+            &helper_env,
+            Duration::from_secs(2400),
+            None,
+        )?;
+
+        let host_triple = match std::env::consts::ARCH {
+            "aarch64" => "aarch64-unknown-linux-gnu",
+            _ => "x86_64-unknown-linux-gnu",
+        };
+        let staging = root.join("prebuilt-staging");
+        launch::directory(&staging)?;
+        println!("Native pre-release CI phase: prebuild-publish");
+        let publish_out = process::run(
+            &binary,
+            &[
+                "helper".into(),
+                "artifacts".into(),
+                "pre-release-prebuilt-bins-publish".into(),
+                "--cargo-target".into(),
+                work.join("cargo-target").to_string_lossy().into_owned(),
+                "--host-triple".into(),
+                host_triple.into(),
+                "--source-sha".into(),
+                source_sha.clone(),
+                "--staging".into(),
+                staging.to_string_lossy().into_owned(),
+            ],
+            &root,
+            &cache_env,
+            Duration::from_secs(600),
+            None,
+        )?;
+        if let Ok(parsed) = crate::json::parse(&publish_out) {
+            let stored = parsed["stored"].as_bool().unwrap_or(false);
+            let files = parsed["files"].as_u64().unwrap_or(0);
+            println!("Native pre-release CI phase: prebuilt-bins (stored={stored} files={files})");
+        }
+        let _ = process::run(
+            &binary,
+            &[
+                "helper".into(),
+                "artifacts".into(),
+                "pre-release-prebuilt-bins-save-deps".into(),
+                "--dir".into(),
+                ci_cache.to_string_lossy().into_owned(),
+            ],
+            &root,
+            &cache_env,
+            Duration::from_secs(600),
+            None,
+        );
+        Ok(())
+    })();
+    drop(bootstrap);
+    if let Err(err) = prebuild_result {
+        println!(
+            "Native pre-release CI phase: prebuilt-bins (non-fatal fallback to shard compilation: {err})"
+        );
+    }
+    Ok(())
 }
 
 /// Upload encrypted failure diagnostics produced by `resolve-nightly-source` or

@@ -695,3 +695,96 @@ fn create_deterministic_ci_scratch_resets_cleanly_cleans_on_drop_and_rejects_sym
         assert!(sentinel.exists());
     }
 }
+
+#[test]
+fn timing_profile_and_prebuilt_bins_env_are_validated_and_wired_in_nightly_workflow() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut env = valid_nightly_env("schedule");
+    env.insert("STORAGE_CONFIG".into(), r#"{"token":"secret-tok"}"#.into());
+    env.insert("RESOLVED_SOURCE_SHA".into(), "a".repeat(40));
+    env.insert("LEAP_CI_TIMING_PROFILE_SHA256".into(), "f".repeat(64));
+    let build_env = Environment::new();
+
+    let cache_env = leap_release_launcher::pre_release_ci::trusted_ci_cache_environment(
+        &env,
+        &build_env,
+        temp.path(),
+    )
+    .expect("cache_env expected");
+    assert_eq!(
+        cache_env
+            .get("LEAP_CI_TIMING_PROFILE_SHA256")
+            .map(String::as_str),
+        Some("f".repeat(64).as_str())
+    );
+    assert_eq!(
+        cache_env
+            .get("LEAP_CI_PREBUILT_BINS_SOURCE_SHA")
+            .map(String::as_str),
+        Some("a".repeat(40).as_str())
+    );
+
+    // Malformed timing/source digests are not forwarded into cache_env.
+    let mut bad_cache = env.clone();
+    bad_cache.insert("LEAP_CI_TIMING_PROFILE_SHA256".into(), "not-sha256".into());
+    bad_cache.insert("RESOLVED_SOURCE_SHA".into(), "not-sha1".into());
+    let sanitized = leap_release_launcher::pre_release_ci::trusted_ci_cache_environment(
+        &bad_cache,
+        &build_env,
+        temp.path(),
+    )
+    .unwrap();
+    assert!(!sanitized.contains_key("LEAP_CI_TIMING_PROFILE_SHA256"));
+    assert!(!sanitized.contains_key("LEAP_CI_PREBUILT_BINS_SOURCE_SHA"));
+
+    // ci_child_environment forwards valid 64-hex timing digest and fails closed on malformed digest.
+    let mut parent = Environment::new();
+    parent.insert("LEAP_CI_TIMING_PROFILE_SHA256".into(), "e".repeat(64));
+    let child =
+        leap_release_launcher::ci_request::ci_child_environment(&parent, &sample_request("worker"))
+            .unwrap();
+    assert_eq!(
+        child
+            .get("LEAP_CI_TIMING_PROFILE_SHA256")
+            .map(String::as_str),
+        Some("e".repeat(64).as_str())
+    );
+    parent.insert("LEAP_CI_TIMING_PROFILE_SHA256".into(), "malformed".into());
+    assert!(
+        leap_release_launcher::ci_request::ci_child_environment(&parent, &sample_request("worker"))
+            .is_err()
+    );
+
+    // nightly-testflight.yml wires timing_profile_sha256 output, prebuild step, and source_ci_gate env.
+    let raw =
+        fs::read_to_string(repository().join(".github/workflows/nightly-testflight.yml")).unwrap();
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["jobs"]["resolve_nightly"]["outputs"]["timing_profile_sha256"].as_str(),
+        Some("${{ steps.source.outputs.timing_profile_sha256 }}")
+    );
+    let resolve_steps = parsed["jobs"]["resolve_nightly"]["steps"]
+        .as_sequence()
+        .unwrap();
+    let prebuild_step = resolve_steps
+        .iter()
+        .find(|s| {
+            s["run"].as_str() == Some("bash ci/native-release/run.sh prebuild-nightly-ci-bins")
+        })
+        .expect("missing prebuild-nightly-ci-bins step");
+    assert_eq!(
+        prebuild_step["env"]["RESOLVED_SOURCE_SHA"].as_str(),
+        Some("${{ steps.source.outputs.source_sha }}")
+    );
+    let gate_steps = parsed["jobs"]["source_ci_gate"]["steps"]
+        .as_sequence()
+        .unwrap();
+    let ci_step = gate_steps
+        .iter()
+        .find(|s| s["run"].as_str() == Some("bash ci/native-release/run.sh pre-release-ci"))
+        .unwrap();
+    assert_eq!(
+        ci_step["env"]["LEAP_CI_TIMING_PROFILE_SHA256"].as_str(),
+        Some("${{ needs.resolve_nightly.outputs.timing_profile_sha256 }}")
+    );
+}
