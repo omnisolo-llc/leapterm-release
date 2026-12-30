@@ -48,6 +48,7 @@ fn main() {
     }
     if [
         "resolve-nightly-source",
+        "prebuild-nightly-ci-bins",
         "pre-release-ci",
         "retain-nightly-diagnostics",
     ]
@@ -61,6 +62,9 @@ fn main() {
         let result = match command.as_str() {
             "resolve-nightly-source" => {
                 leap_release_launcher::pre_release_ci::resolve_nightly_source(&environment)
+            }
+            "prebuild-nightly-ci-bins" => {
+                leap_release_launcher::pre_release_ci::prebuild_nightly_ci_bins(&environment)
             }
             "pre-release-ci" => {
                 leap_release_launcher::pre_release_ci::run_pre_release_ci(&environment)

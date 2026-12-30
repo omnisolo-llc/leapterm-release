@@ -254,6 +254,19 @@ pub fn ci_child_environment(
             predecessor.clone(),
         );
     }
+    if let Some(timing_sha) = parent
+        .get("LEAP_CI_TIMING_PROFILE_SHA256")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !crate::source_api::hash(timing_sha) {
+            return Err("Invalid source-CI timing profile digest");
+        }
+        result.insert(
+            "LEAP_CI_TIMING_PROFILE_SHA256".into(),
+            timing_sha.to_owned(),
+        );
+    }
     if let Some(cache_dir) = parent
         .get("LEAP_TRUSTED_CI_CACHE_DIR")
         .map(|s| s.trim())
