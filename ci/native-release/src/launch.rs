@@ -1111,7 +1111,7 @@ pub(crate) fn fetch_reviewed_branch(
             ]),
             acquisition,
             Duration::from_secs(300),
-            4,
+            5,
         )?;
         return source::resolve_revision(src, requested_sha, acquisition);
     }
@@ -1130,7 +1130,7 @@ pub(crate) fn fetch_reviewed_branch(
         ]),
         acquisition,
         Duration::from_secs(180),
-        4,
+        5,
     )?;
     match source::resolve_revision(src, requested_sha, acquisition) {
         Ok(sha) => Ok(sha),
@@ -1148,7 +1148,7 @@ pub(crate) fn fetch_reviewed_branch(
             }
             args.push("origin".into());
             args.push(refspec);
-            source::git_retry(src, &args, acquisition, Duration::from_secs(300), 4)?;
+            source::git_retry(src, &args, acquisition, Duration::from_secs(300), 5)?;
             source::resolve_revision(src, requested_sha, acquisition)
         }
     }

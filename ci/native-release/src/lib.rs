@@ -166,6 +166,7 @@ pub fn clean_environment(parent: &Environment) -> Environment {
                     | "LC_ALL"
                     | "RUSTUP_HOME"
                     | "JAVA_HOME"
+                    | "JAVA_HOME_21_X64"
                     | "ANDROID_HOME"
                     | "ANDROID_SDK_ROOT"
                     | "DEVELOPER_DIR"

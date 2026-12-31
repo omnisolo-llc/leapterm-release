@@ -1007,7 +1007,7 @@ jobs:
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
-          java-version: '17.0.20+101'
+          java-version: '21.0.13+1.2'
       - name: Restore public Flutter SDK cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -1421,7 +1421,7 @@ jobs:
         if: matrix.target == 'android'
         with:
           distribution: temurin
-          java-version: '17.0.20+101'
+          java-version: '21.0.13+1.2'
       - name: Execute reviewed release task
         run: bash ci/native-release/run.sh run
         env:
