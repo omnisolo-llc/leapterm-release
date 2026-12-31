@@ -575,6 +575,7 @@ mod tests {
                 let _ = stream.read(&mut req);
                 if attempt == 0 {
                     // Close immediately with no HTTP status line so curl fails with transport error.
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                     drop(stream);
                     continue;
                 }
@@ -585,6 +586,8 @@ mod tests {
                     body
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
 
@@ -598,7 +601,7 @@ mod tests {
             allow_loopback_http: true,
         };
         let work = tempfile::tempdir().unwrap();
-        let env = Environment::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
+        let env = crate::clean_environment(&std::env::vars().collect());
         let (status, payload) = client
             .get_json(&env, work.path(), "")
             .expect("get_json must retry and recover after transient curl transport failure");
