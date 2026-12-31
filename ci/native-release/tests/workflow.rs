@@ -1544,7 +1544,7 @@ fn pinned_actions_sdk_versions_and_real_relay_suites_remain_required() {
                 assert_eq!(version, "24.21.0");
             }
             if let Some(version) = step["with"]["java-version"].as_str() {
-                assert_eq!(version, "17.0.20+101");
+                assert_eq!(version, "21.0.13+1.2");
             }
         }
     }

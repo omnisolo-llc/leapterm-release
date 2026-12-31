@@ -104,10 +104,27 @@ impl GitHubAssetClient {
     fn get_json(&self, env: &Environment, work: &Path, path: &str) -> Result<(u16, Value)> {
         let url = format!("{}/repos/{}{path}", self.api_base, self.source_repo);
         let headers = self.auth_headers("application/vnd.github+json");
+        let mut last_err = "GitHub storage metadata request failed";
         for attempt in 0..5u64 {
-            let resp = curl_request(env, work, "GET", &url, &headers, None, None, MAX_METADATA)?;
+            let backoff_ms = if self.is_live_github() {
+                500u64.saturating_mul(1u64 << attempt.min(3))
+            } else {
+                150 * (attempt + 1)
+            };
+            let resp =
+                match curl_request(env, work, "GET", &url, &headers, None, None, MAX_METADATA) {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        last_err = err;
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                };
             if matches!(resp.status, 429 | 500 | 502 | 503 | 504) && attempt < 4 {
-                std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
                 continue;
             }
             if (300..400).contains(&resp.status) {
@@ -120,7 +137,7 @@ impl GitHubAssetClient {
             };
             return Ok((resp.status, val));
         }
-        Err("GitHub storage metadata request failed")
+        Err(last_err)
     }
 
     fn require_private(&self, env: &Environment, work: &Path) -> Result<()> {
@@ -528,5 +545,67 @@ impl GitHubAssetClient {
         }
         self.download_asset(env, work, asset_id, size, &hash)?;
         Ok(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    #[test]
+    fn get_json_retries_transient_curl_transport_failure_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                if attempt == 0 {
+                    // Close immediately with no HTTP status line so curl fails with transport error.
+                    drop(stream);
+                    continue;
+                }
+                let body = r#"{"full_name":"example/private","private":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let client = GitHubAssetClient {
+            source_repo: "example/private".into(),
+            kind: "diagnostics".into(),
+            token: "synthetic_test_token_value".into(),
+            identity: json!({"run_id": "1"}),
+            api_base: format!("http://{addr}"),
+            upload_base: format!("http://{addr}"),
+            allow_loopback_http: true,
+        };
+        let work = tempfile::tempdir().unwrap();
+        let env = Environment::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
+        let (status, payload) = client
+            .get_json(&env, work.path(), "")
+            .expect("get_json must retry and recover after transient curl transport failure");
+        assert_eq!(status, 200);
+        assert_eq!(payload["full_name"].as_str(), Some("example/private"));
+        assert_eq!(payload["private"].as_bool(), Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        handle.join().unwrap();
     }
 }

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 const MAX_FILES: usize = 100_000;
-const GIT_TRANSIENT_RETRY_ATTEMPTS: usize = 4;
+const GIT_TRANSIENT_RETRY_ATTEMPTS: usize = 5;
 #[derive(Debug)]
 pub struct Entry {
     pub mode: String,
@@ -129,6 +129,15 @@ pub fn cleanup_git_lock_files(root: &Path) {
     }
 }
 
+pub fn git_retry_backoff(attempt: usize) -> Duration {
+    match attempt {
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        3 => Duration::from_secs(10),
+        _ => Duration::from_secs(20),
+    }
+}
+
 pub fn git_retry(
     root: &Path,
     args: &[String],
@@ -146,7 +155,7 @@ pub fn git_retry(
                 last_err = err;
                 cleanup_git_lock_files(root);
                 if attempt < attempts {
-                    thread::sleep(Duration::from_secs(attempt as u64));
+                    thread::sleep(git_retry_backoff(attempt));
                 }
             }
         }

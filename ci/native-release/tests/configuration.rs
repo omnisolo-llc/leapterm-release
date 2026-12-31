@@ -808,3 +808,39 @@ fn git_retry_cleans_stale_git_locks_and_succeeds_against_real_bare_repo() {
     .unwrap();
     assert_eq!(resolved.trim(), expected_sha);
 }
+
+#[test]
+fn clean_environment_preserves_java_home_21_and_strips_java_home_17() {
+    let parent = Environment::from([
+        ("PATH".into(), "/usr/bin".into()),
+        ("JAVA_HOME".into(), "/opt/jdk-21".into()),
+        ("JAVA_HOME_21_X64".into(), "/opt/jdk-21".into()),
+        ("JAVA_HOME_17_X64".into(), "/opt/jdk-17".into()),
+    ]);
+    let clean = leap_release_launcher::clean_environment(&parent);
+    assert_eq!(
+        clean.get("JAVA_HOME").map(String::as_str),
+        Some("/opt/jdk-21")
+    );
+    assert_eq!(
+        clean.get("JAVA_HOME_21_X64").map(String::as_str),
+        Some("/opt/jdk-21")
+    );
+    assert!(!clean.contains_key("JAVA_HOME_17_X64"));
+}
+
+#[test]
+fn git_retry_backoff_grows_across_attempts() {
+    let delays: Vec<std::time::Duration> = (1..=4)
+        .map(leap_release_launcher::source::git_retry_backoff)
+        .collect();
+    assert_eq!(
+        delays,
+        vec![
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(20),
+        ]
+    );
+}
