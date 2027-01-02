@@ -350,33 +350,6 @@ fn summarize_cache_counts(output: &[u8], first_key: &str, second_key: &str) -> O
     Some((a, b))
 }
 
-fn create_private_scratch(
-    env: &Environment,
-    prefix: &str,
-) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
-    let runner = PathBuf::from(required(env, "RUNNER_TEMP")?)
-        .canonicalize()
-        .map_err(|_| "Pre-release CI runner directory unavailable")?;
-    guards::directory(&runner)?;
-    let scratch = tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(&runner)
-        .map_err(|_| "Private pre-release CI workspace unavailable")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|_| "Cannot secure pre-release CI workspace")?;
-    }
-    let root = scratch
-        .path()
-        .canonicalize()
-        .map_err(|_| "Private pre-release CI workspace unavailable")?;
-    let src = root.join("source");
-    launch::directory(&src)?;
-    Ok((scratch, root, src))
-}
-
 pub struct DeterministicScratch(PathBuf);
 
 impl DeterministicScratch {
@@ -467,7 +440,7 @@ pub fn resolve_nightly_source(env: &Environment) -> Result<()> {
         return Err("Invalid requested source SHA");
     }
     let builder_sha = required(env, "GITHUB_SHA")?.to_owned();
-    let (_scratch, root, src) = create_private_scratch(env, "native-nightly-resolve-")?;
+    let (_scratch, root, src) = create_deterministic_ci_scratch(env, "n-ci")?;
     let mut bootstrap = launch::private_file(&root.join("bootstrap.log"), b"")?;
     launch::private_file(&root.join("task.log"), b"")?;
 
