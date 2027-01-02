@@ -125,7 +125,7 @@ pub fn resolve_native_cargo_home(root: &Path, env: &Environment) -> Result<PathB
     ensure_safe_dir(&root.join("cargo-home"))
 }
 
-fn append_field(hasher: &mut Sha256, label: &str, bytes: &[u8]) {
+pub(crate) fn append_field(hasher: &mut Sha256, label: &str, bytes: &[u8]) {
     hasher.update(label.as_bytes());
     hasher.update(b":");
     hasher.update((bytes.len() as u64).to_le_bytes());
@@ -379,17 +379,17 @@ fn extract_toml_path_values(content: &str) -> Vec<String> {
     paths
 }
 
-enum CacheBackend {
+pub(crate) enum CacheBackend {
     S3(S3Client),
     GitHub(GitHubBuildCacheClient),
 }
 
-enum ResolvedHead {
+pub(crate) enum ResolvedHead {
     S3(String),
     GitHub(crate::native_target_cache_github::GitHubCachedAsset),
 }
 
-fn resolve_cache_backend(
+pub(crate) fn resolve_cache_backend(
     cache_env: &Environment,
     github_api_base: &str,
     github_upload_base: &str,
@@ -432,7 +432,7 @@ fn marker_matches(target_dir: &Path, key: &str) -> bool {
         && fs::read_to_string(&path).is_ok_and(|s| s.trim() == key)
 }
 
-fn run_cmd_env(
+pub(crate) fn run_cmd_env(
     cwd: &Path,
     bin: &str,
     args: &[&str],

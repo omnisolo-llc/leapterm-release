@@ -1442,25 +1442,66 @@ pub(crate) fn build_release_cli(
             Some(bootstrap),
         )?;
     }
-    let cache_lookup =
-        crate::native_target_cache::restore(src, &manifest, root, &target_dir, &build, cache_env);
-    log_native_cache_lookup(&cache_lookup);
-    println!("Native release phase: native-tool-build");
-    process::run(
-        Path::new("cargo"),
-        &[
-            "+1.95.0".into(),
-            "build".into(),
-            "--locked".into(),
-            "--release".into(),
-            "--manifest-path".into(),
-            manifest.to_string_lossy().into_owned(),
-        ],
-        root,
-        &build,
-        Duration::from_secs(1800),
-        Some(bootstrap),
-    )?;
+    let binary_cache_lookup = if skip_tool_tests {
+        let lookup = crate::native_binary_cache::restore(
+            src,
+            root,
+            &target_dir,
+            &binary,
+            source_sha,
+            &build,
+            cache_env,
+        );
+        match &lookup {
+            Ok(crate::native_target_cache::CacheLookup::Hit(_)) => {
+                println!("Native release phase: native-binary-cache (hit)");
+            }
+            Ok(crate::native_target_cache::CacheLookup::Miss(_)) => {
+                println!("Native release phase: native-binary-cache (miss)");
+            }
+            Ok(crate::native_target_cache::CacheLookup::Unavailable) => {}
+            Err(err) => {
+                eprintln!("Native release warning: native-binary-cache restore failed: {err}");
+            }
+        }
+        Some(lookup)
+    } else {
+        None
+    };
+    let reused_cached_binary = matches!(
+        binary_cache_lookup,
+        Some(Ok(crate::native_target_cache::CacheLookup::Hit(_)))
+    );
+    let cache_lookup = if reused_cached_binary {
+        Ok(crate::native_target_cache::CacheLookup::Unavailable)
+    } else {
+        let lookup = crate::native_target_cache::restore(
+            src,
+            &manifest,
+            root,
+            &target_dir,
+            &build,
+            cache_env,
+        );
+        log_native_cache_lookup(&lookup);
+        println!("Native release phase: native-tool-build");
+        process::run(
+            Path::new("cargo"),
+            &[
+                "+1.95.0".into(),
+                "build".into(),
+                "--locked".into(),
+                "--release".into(),
+                "--manifest-path".into(),
+                manifest.to_string_lossy().into_owned(),
+            ],
+            root,
+            &build,
+            Duration::from_secs(1800),
+            Some(bootstrap),
+        )?;
+        lookup
+    };
     frozen.verify()?;
     source::verify_tools(src, &checkout)?;
     source::verify(src, source_sha, &checkout, false, 0)?;
@@ -1477,6 +1518,17 @@ pub(crate) fn build_release_cli(
             cache_env,
             key,
         ));
+    }
+    if let Some(Ok(crate::native_target_cache::CacheLookup::Miss(ref bin_key))) =
+        binary_cache_lookup
+    {
+        match crate::native_binary_cache::save(root, &target_dir, &binary, cache_env, bin_key) {
+            Ok(true) => println!("Native release phase: native-binary-cache (saved)"),
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("Native release warning: native-binary-cache save failed: {err}");
+            }
+        }
     }
     Ok((binary, build))
 }
